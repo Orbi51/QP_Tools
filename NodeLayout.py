@@ -718,6 +718,14 @@ def _drop_frames(tree, only=None):
             tree.nodes.remove(f)
 
 
+def _hide_unused_inputs(tree, only=None):
+    """Group Input nodes show only their linked sockets (the empty extension socket stays)."""
+    for n in tree.nodes:
+        if n.bl_idname == 'NodeGroupInput' and (only is None or n.name in only):
+            for o in n.outputs:
+                o.hide = bool(o.identifier) and not o.is_linked
+
+
 def _drop_unlinked_inputs(tree, only=None):
     """Group Input nodes with no links do nothing: remove them, keeping one if the tree would have none."""
     gis = [n for n in tree.nodes if n.bl_idname == 'NodeGroupInput']
@@ -927,6 +935,7 @@ def layout_clusters(tree, clusters=None, frames=True, split_inputs=True, keep_fr
         nodes, preds, succs, order = _graph(tree, only)
         pos = {k: i for i, k in enumerate(order)}
         clusters = [(lab, sorted(ms, key=lambda k: pos[k])) for lab, ms in clusters]
+    _hide_unused_inputs(tree, only)                            # before sizes are measured: smaller clusters
     for n in nodes:                                            # unassigned nodes get their own cluster
         if n.name not in cid:
             cid[n.name] = len(clusters)
