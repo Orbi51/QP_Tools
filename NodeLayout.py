@@ -37,6 +37,7 @@ GRID = 20.0                      # node snapping grid (absolute locations, measu
 MIN_CLEAR = 8.0                  # smallest gap left between two nodes after snapping
 ALIGN_TOL = 4 * SOCK_DY          # a field link may bend this much so its nodes share a top (no staircase)
 _SCALE = [1.0]                   # node.dimensions / view units (the UI scale), set per tree by _measure_scale
+_SPLIT = [True]                  # split Group Inputs (layout_clusters' split_inputs), read by _layout_block
 
 
 def _measure_scale(tree):
@@ -189,7 +190,9 @@ def _graph(tree, only=None):
 
 
 def _is_flow(n):
-    if n.bl_idname in ('NodeGroupInput', 'NodeGroupOutput'):
+    if n.bl_idname == 'NodeGroupInput':                # flow only when it feeds a flow (split ones often don't)
+        return any(o.type in FLOW_TYPES and o.is_linked for o in n.outputs)
+    if n.bl_idname == 'NodeGroupOutput':
         return True
     return any(s.type in FLOW_TYPES for s in list(n.inputs) + list(n.outputs) if s.enabled)
 
@@ -334,6 +337,10 @@ def auto_clusters(tree, only=None):
         else:
             cl[k] = k
             cpos[k] = pos[k]
+    # Group Input links never tie clusters together (the layout gives each cluster its own Group Input)
+    gin = {k for k in cl if tree.nodes[k].bl_idname == 'NodeGroupInput'}
+    succs = {k: (set() if k in gin else v) for k, v in succs.items()}
+    preds = {k: v - gin for k, v in preds.items()}
     _merge_cycles(cl, succs)
     # merge tiny clusters along straight geometry chains (in the order of their first node that is not a Group Input:
     # the layout splits those, so they would change the merge order on the next run)
@@ -368,7 +375,8 @@ def auto_clusters(tree, only=None):
                     del members[c]
                     changed = True
     out = []
-    for c, ms in sorted(members.items(), key=lambda kv: min(pos[k] for k in kv[1])):
+    for c, ms in sorted(members.items(), key=lambda kv: min(pos[k] for k in kv[1] if k not in gin or
+                                                             all(j in gin for j in kv[1]))):
         lab = tree.nodes[c[2:]].label if c.startswith("F:") and tree.nodes[c[2:]].label else _label(tree, ms, c)
         out.append((lab, ms))
     return out
@@ -649,6 +657,35 @@ def _layout_block(tree, ms, preds, succs, reroutes=True):
         inside = [col[s] for s in succs[k] if s in S]
         if inside:
             col[k] = max(col[k], min(inside) - 1)
+    # a Group Input feeding several columns: one per column, next to its consumers, showing only what they use
+    for gi in [k for k in ms if _SPLIT[0] and tree.nodes[k].bl_idname == 'NodeGroupInput']:
+        by_c = {}
+        for l in list(tree.links):
+            if l.from_node.name == gi and l.to_node.name in S and not l.is_muted:
+                by_c.setdefault(col[l.to_node.name], []).append(l)
+        if len(by_c) <= 1:
+            continue
+        for c_, ls in sorted(by_c.items())[1:]:
+            ng = tree.nodes.new("NodeGroupInput")
+            used = set()
+            for l in ls:
+                fid = l.from_socket.identifier
+                b_ = l.to_node.name
+                _relink(tree, l, next(o for o in ng.outputs if o.identifier == fid))
+                used.add(fid)
+                preds[b_].discard(gi)
+                preds[b_].add(ng.name)
+                succs[gi].discard(b_)
+            for o in ng.outputs:
+                o.hide = bool(o.identifier) and o.identifier not in used
+            preds[ng.name] = set()
+            succs[ng.name] = {l.to_node.name for l in tree.links if l.from_node == ng}
+            S.add(ng.name)
+            order.insert(0, ng.name)
+            col[ng.name] = c_ - 1
+        for o in tree.nodes[gi].outputs:
+            o.hide = bool(o.identifier) and not o.is_linked
+        col[gi] = min(by_c) - 1
     cols = [[] for _ in range(last + 1)]
     for k in order:
         cols[col[k]].append(k)
@@ -1014,6 +1051,21 @@ def _hide_unused_inputs(tree, only=None):
                 o.hide = bool(o.identifier) and not o.is_linked
 
 
+def _join_group_inputs(tree, only=None):
+    """Merge the Group Inputs into one (the one with the most links), so the layout splits them again the same way
+    on every run: a split left by an earlier run would change the clusters the next run finds."""
+    gis = sorted((n for n in tree.nodes if n.bl_idname == 'NodeGroupInput' and (only is None or n.name in only)),
+                 key=lambda n: (-sum(len(o.links) for o in n.outputs), n.name))
+    for n in gis[1:]:
+        for o in n.outputs:
+            for l in list(o.links):
+                muted = l.is_muted
+                _relink(tree, l, next(x for x in gis[0].outputs if x.identifier == o.identifier)).is_muted = muted
+        tree.nodes.remove(n)
+    if len(gis) > 1:                   # out of its frame: it joins the cluster of what it feeds, whichever one was kept
+        gis[0].parent = None
+
+
 def _drop_unlinked_inputs(tree, only=None):
     """Group Input nodes with no links do nothing: remove them, keeping one if the tree would have none."""
     gis = [n for n in tree.nodes if n.bl_idname == 'NodeGroupInput']
@@ -1188,6 +1240,9 @@ def layout_clusters(tree, clusters=None, frames=True, split_inputs=True, keep_fr
             return {"clusters": 0, "main": 0, "lanes": 0}
         anchor = _corner(tree, only)
     _dissolve_reroutes(tree, only)
+    _SPLIT[0] = split_inputs
+    if split_inputs:
+        _join_group_inputs(tree, only)
     _drop_unlinked_inputs(tree, only)
     if only is not None:
         only = {k for k in only if k in tree.nodes}
