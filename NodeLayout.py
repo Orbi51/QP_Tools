@@ -472,11 +472,12 @@ def _align_rows(tree, cols, S):
             continue
         if (a in S) != (b_ in S) and l.from_socket.type in FLOW_TYPES:
             if b_ in S:                                # (node, socket offset, columns crossed: lo < i < hi)
-                edge[(b_, l.to_socket.identifier)] = (b_, _in_y(tree.nodes[b_], l.to_socket.identifier), -1, ci[b_])
+                edge[(b_, 'in', l.to_socket.identifier)] = (b_, _in_y(tree.nodes[b_], l.to_socket.identifier), -1,
+                                                           ci[b_])
                 pin[b_] = 0.0
             else:
-                edge[(a, l.from_socket.identifier)] = (a, _out_y(tree.nodes[a], l.from_socket.identifier), ci[a],
-                                                       len(cols))
+                edge[(a, 'out', l.from_socket.identifier)] = (a, _out_y(tree.nodes[a], l.from_socket.identifier),
+                                                              ci[a], len(cols))
         if a in S and b_ in S:
             na, nb = tree.nodes[a], tree.nodes[b_]
             d = _out_y(na, l.from_socket.identifier) - _in_y(nb, l.to_socket.identifier)
@@ -491,25 +492,28 @@ def _align_rows(tree, cols, S):
     def rows(i, top):
         return ({(top[k] - off, False) for k, off, lo, hi in through.values() if lo < i < hi}
                 | {(top[k] - off, True) for k, off, lo, hi in edge.values() if lo < i < hi})
-    return _sweep(cols, ins, outs, hs, GAP_Y, rows, pin=pin)
+    # field nodes hang from what they use them (the flow node on the main line), flow nodes follow what feeds them
+    pull = {k for k in S if not _is_flow(tree.nodes[k])}
+    return _sweep(cols, ins, outs, hs, GAP_Y, rows, pin=pin, pull=pull)
 
 
-def _sweep(cols, ins, outs, hs, gap, rows=None, main=(), pin=None):
+def _sweep(cols, ins, outs, hs, gap, rows=None, main=(), pin=None, pull=()):
     """Tops for the items of `cols` (lists, left to right, each in its top-down order). ins[k] / outs[k]:
     [(other item, d, flow)], the link straight when top[target] = top[source] - d. Each item moves to its preferred
-    link (a flow link first, else the median; items fed by nothing follow what they feed), as close as the column
-    order and gaps allow; a few passes left to right let the moves settle. rows(column index, top): [(height, ceiling)]
-    that must stay clear in that column; every item goes under a ceiling. Items in `main` follow links to other
-    `main` items when they have some, and win over the others when the column order makes them compete. pin:
-    {item: wanted top} that wins the same way. Returns {item: top}, the highest at 0."""
+    link (a flow link first, else the median), from what feeds it, or for the items in `pull` (and the ones fed by
+    nothing) from what they feed, as close as the column order and gaps allow; passes in both directions let the
+    moves settle. rows(column index, top): [(height, ceiling)] that must stay clear in that column; every item goes
+    under a ceiling. Items in `main` follow links to other `main` items when they have some, and win over the
+    others when the column order makes them compete. pin: {item: wanted top} that wins the same way.
+    Returns {item: top}, the highest at 0."""
     top = {}
     for c in cols:
         y = 0.0
         for k in c:
             top[k] = y
             y -= hs[k] + gap
-    for _ in range(3):
-        for i, c in enumerate(cols):
+    for p in range(6):
+        for i, c in (enumerate(cols) if p % 2 == 0 else reversed(list(enumerate(cols)))):
             want, wt = [], []
             for k in c:
                 if pin and k in pin:
@@ -518,7 +522,9 @@ def _sweep(cols, ins, outs, hs, gap, rows=None, main=(), pin=None):
                     continue
                 ii = (k in main and [x for x in ins[k] if x[0] in main]) or ins[k]
                 oo = (k in main and [x for x in outs[k] if x[0] in main]) or outs[k]
-                cand = [(f, top[a] - d) for a, d, f in ii] or [(f, top[b_] + d) for b_, d, f in oo]
+                up = [(f, top[a] - d) for a, d, f in ii]
+                down = [(f, top[b_] + d) for b_, d, f in oo]
+                cand = (down or up) if k in pull else (up or down)
                 vs = sorted(v for f, v in cand if f) or sorted(v for _, v in cand)
                 want.append(vs[(len(vs) - 1) // 2] if vs else top[k])
                 wt.append((1e3 if k in main else 1.0) if vs else 1e-3)
