@@ -1,7 +1,7 @@
 {
     "addon": {
-        "version": "2.5.6",
-        "changelog": "- Cluster Layout: links skipping one column connect directly instead of through a reroute\n- Cluster Layout: nodes and clusters line up so links run straight; the main Geometry/Shader line runs along the top of each cluster, kept clear of nodes, with field nodes hanging just under it\n- Cluster Layout: nodes land on the snapping grid, so moving one with snapping on no longer jumps it\n- Cluster Layout: Group Input nodes hide unused sockets on every input node",
-        "download_url": "https://github.com/Orbi51/QP_Tools/releases/download/v2.5.6/QP_Tools_V2.5.6.zip"
+        "version": "2.5.7",
+        "changelog": "- Cluster Layout: no more overlapping nodes after laying out a full tree (nested groups not yet drawn got node heights that were too short, mainly Color Ramp, curves, image textures and collapsed nodes)\n- Cluster Layout: grid snapping no longer drifts along a chain and always leaves a small gap between stacked nodes",
+        "download_url": "https://github.com/Orbi51/QP_Tools/releases/download/v2.5.7/QP_Tools_V2.5.7.zip"
     }
 }
