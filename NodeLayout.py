@@ -3,8 +3,8 @@
 Each geometry (or shader) step sits with the field nodes that feed it in a compact block; blocks follow the flow
 left to right with wider gaps, each in a labelled frame. A big block made of several steps (typically a kept
 frame) is laid out the same way inside, its steps in nested sub-frames; other big blocks are split into the parts
-that each feed one node. Every link goes left to right; links that skip columns get reroutes so they never
-run behind nodes. Existing frames are kept as clusters (Keep Frames), existing reroutes are replaced, so running
+that each feed one node. Every link goes left to right; inside a block nodes move up or down so their links run
+straight where they can, and links that skip two or more columns get reroutes so they never run behind nodes. Existing frames are kept as clusters (Keep Frames), existing reroutes are replaced, so running
 it again gives the same result. Each cluster gets its own Group Input showing only the sockets it uses.
 Works on geometry, shader and other node trees.
 """
@@ -32,6 +32,7 @@ FLOW_TYPES = {'GEOMETRY', 'SHADER'}
 # nodes); such links are routed directly
 NO_REROUTE = {'NodeSocketImage', 'NodeSocketMenu', 'NodeSocketShader', 'NodeSocketBundle', 'NodeSocketClosure'}
 SOCK_Y0, SOCK_DY = 33.5, 20.6    # first output socket below the node top, spacing (view units, measured in 5.2)
+SOCK_BOT = 16.0                  # last input socket above the node bottom (measured in 5.2)
 _SCALE = [1.0]                   # node.dimensions / view units (the UI scale), set per tree by _measure_scale
 
 
@@ -41,15 +42,51 @@ def _measure_scale(tree):
     _SCALE[0] = r[len(r) // 2] if r else 1.0
 
 
+def _inline_in(n, o):
+    """The input drawn on the same row as output `o`: in 5.x built-in nodes draw a Geometry input and output of the
+    same name on one row, under the node's buttons (group nodes don't)."""
+    if bpy.app.version < (5, 0, 0) or o.type != 'GEOMETRY' or n.bl_idname.endswith('Group') \
+            or n.bl_idname in ('NodeGroupInput', 'NodeGroupOutput'):
+        return None
+    return next((i for i in n.inputs if i.enabled and not i.hide and i.type == 'GEOMETRY' and i.name == o.name), None)
+
+
+def _rows(s):
+    """Rows an input takes: an unlinked vector shows its three fields under its label."""
+    return 4 if s.type == 'VECTOR' and not s.is_linked and not s.hide_value else 1
+
+
+def _in_y(n, ident):
+    """Distance from the node top to the input socket `ident`. Inputs are drawn last, so they are counted up from
+    the node bottom (the buttons above them have no known height)."""
+    if n.bl_idname == 'NodeReroute':
+        return 0.0
+    if n.hide:
+        return 12.0
+    vis = [i for i in n.inputs if i.enabled and not i.hide]
+    k = next((j for j, i in enumerate(vis) if i.identifier == ident), len(vis) - 1)
+    if k < 0:
+        return SOCK_Y0
+    below = sum(_rows(i) for i in vis[k + 1:])
+    return _h(n) - SOCK_BOT - SOCK_DY * (below + _rows(vis[k]) - 1)
+
+
 def _out_y(n, ident):
-    """Distance from the node top to the output socket `ident` (outputs are drawn first, under the header)."""
+    """Distance from the node top to the output socket `ident` (outputs are drawn first, under the header, except
+    the ones on the row of an input)."""
     if n.bl_idname == 'NodeReroute':
         return 0.0
     if n.hide:
         return 12.0
     vis = [o for o in n.outputs if o.enabled and not o.hide]
-    i = next((j for j, o in enumerate(vis) if o.identifier == ident), 0)
-    return SOCK_Y0 + SOCK_DY * i
+    o = next((o for o in vis if o.identifier == ident), None)
+    if o is None:
+        return SOCK_Y0
+    inl = _inline_in(n, o)
+    if inl is not None:
+        return _in_y(n, inl.identifier)
+    above = [p for p in vis[:vis.index(o)] if _inline_in(n, p) is None]
+    return SOCK_Y0 + SOCK_DY * len(above)
 
 
 def _h(n):
@@ -355,14 +392,15 @@ def _postdom_groups(tree, ms, preds, succs):
 
 
 def _add_reroutes(tree, ms, col, preds, succs):
-    """Links that skip columns inside a block get a reroute per crossed column, so they never pass behind nodes.
+    """Links that skip two or more columns inside a block get a reroute per crossed column, so they never pass behind
+    nodes (a link skipping one column stays direct: its nodes are close, a reroute would only add clutter).
     Returns [(source node, source socket identifier, [(column, reroute name)])] and rebuilds preds / succs for
     the block."""
     S = set(ms)
     chains = {}
     for l in list(tree.links):
         a, b_ = l.from_node.name, l.to_node.name
-        if a not in S or b_ not in S or col[b_] - col[a] <= 1 or l.from_socket.bl_idname in NO_REROUTE:
+        if a not in S or b_ not in S or col[b_] - col[a] <= 2 or l.from_socket.bl_idname in NO_REROUTE:
             continue
         chain = chains.setdefault((a, l.from_socket.identifier), {})
         prev = l.from_socket
@@ -397,6 +435,60 @@ def _entry_chain(tree, order, S, preds):
     return fixed
 
 
+def _stack(want, wt, hs):
+    """Tops closest to `want` (weighted least squares) that keep the column order with GAP_Y between nodes. With
+    z = top + (heights and gaps above), the order constraint is just z non-increasing: pool adjacent violators."""
+    off, s = [], 0.0
+    for h in hs:
+        off.append(s)
+        s += h + GAP_Y
+    pools = []                                         # [total weight, weighted mean, count]
+    for t, w in zip((v + o for v, o in zip(want, off)), wt):
+        pools.append([w, t, 1])
+        while len(pools) > 1 and pools[-1][1] > pools[-2][1]:
+            w2, t2, n2 = pools.pop()
+            p = pools[-1]
+            p[1] = (p[0] * p[1] + w2 * t2) / (p[0] + w2)
+            p[0] += w2
+            p[2] += n2
+    z = [p[1] for p in pools for _ in range(p[2])]
+    return [zi - o for zi, o in zip(z, off)]
+
+
+def _align_rows(tree, cols, S):
+    """Node tops in each column: every node moves to where its main link runs straight (the link from the node
+    feeding it, a flow link if it has one, else the median of its links; a node fed by nothing in the block lines
+    up with what it feeds), as close to that as the column order and gaps allow. Returns {name: top}, top row at 0."""
+    ins, outs = {k: [] for k in S}, {k: [] for k in S}
+    for l in tree.links:
+        a, b_ = l.from_node.name, l.to_node.name
+        if a in S and b_ in S and a != b_ and not l.is_muted:
+            na, nb = tree.nodes[a], tree.nodes[b_]
+            d = _out_y(na, l.from_socket.identifier) - _in_y(nb, l.to_socket.identifier)
+            flow = l.from_socket.type in FLOW_TYPES
+            ins[b_].append((a, d, flow))               # straight when top[b] = top[a] - d
+            outs[a].append((b_, d, flow))
+    hs = {k: _h(tree.nodes[k]) for c in cols for k in c}
+    top = {}
+    for c in cols:
+        y = 0.0
+        for k in c:
+            top[k] = y
+            y -= hs[k] + GAP_Y
+    for _ in range(3):
+        for c in cols:
+            want, wt = [], []
+            for k in c:
+                cand = [(f, top[a] - d) for a, d, f in ins[k]] or [(f, top[b_] + d) for b_, d, f in outs[k]]
+                vs = sorted(v for f, v in cand if f) or sorted(v for _, v in cand)
+                want.append(vs[(len(vs) - 1) // 2] if vs else top[k])
+                wt.append(1.0 if vs else 1e-3)
+            for k, y in zip(c, _stack(want, wt, [hs[k] for k in c])):
+                top[k] = y
+    y0 = max(top.values(), default=0.0)
+    return {k: y - y0 for k, y in top.items()}
+
+
 def _layout_block(tree, ms, preds, succs, reroutes=True):
     """Lay out one cluster at the origin; returns (locations, width, height)."""
     S = set(ms)
@@ -425,6 +517,7 @@ def _layout_block(tree, ms, preds, succs, reroutes=True):
             c.sort(key=lambda k: rank[k])
             for i, k in enumerate(c):
                 rank[k] = (rank[k][0], float(i))
+    top = _align_rows(tree, cols, S)
     chains = _add_reroutes(tree, order, col, preds, succs) if reroutes else []
     rcols = {c for _, _, rs in chains for c, _ in rs}
     x, H = 0.0, 0.0
@@ -436,13 +529,11 @@ def _layout_block(tree, ms, preds, succs, reroutes=True):
         occ.append([])
         if not w:
             continue
-        y = 0.0
         for k in c:
+            y, h = top[k], _h(tree.nodes[k])
             loc[k] = (x, y)
-            h = _h(tree.nodes[k])
             occ[ci].append((y - h, y))
-            y -= h + GAP_Y
-        H = max(H, -y)
+            H = max(H, h - y + GAP_Y)
         x += w + GAP_X
 
     # a chain runs straight at the height of its source socket, or at the nearest height that is free in every
