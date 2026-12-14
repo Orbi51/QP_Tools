@@ -33,6 +33,7 @@ FLOW_TYPES = {'GEOMETRY', 'SHADER'}
 NO_REROUTE = {'NodeSocketImage', 'NodeSocketMenu', 'NodeSocketShader', 'NodeSocketBundle', 'NodeSocketClosure'}
 SOCK_Y0, SOCK_DY = 33.5, 20.6    # first output socket below the node top, spacing (view units, measured in 5.2)
 SOCK_BOT = 16.0                  # last input socket above the node bottom (measured in 5.2)
+GRID = 20.0                      # node snapping grid (absolute locations, measured in 5.2)
 _SCALE = [1.0]                   # node.dimensions / view units (the UI scale), set per tree by _measure_scale
 
 
@@ -459,13 +460,24 @@ def _align_rows(tree, cols, S):
     """Node tops in each column: every node moves to where its main link runs straight (the link from the node
     feeding it, a flow link if it has one, else the median of its links; a node fed by nothing in the block lines
     up with what it feeds), as close to that as the column order and gaps allow. A flow link that crosses columns
-    keeps its row clear in them, so it runs straight instead of dipping under the nodes in its way.
+    keeps its row clear in them, so it runs straight instead of dipping under the nodes in its way. The main line
+    entering or leaving the block runs along its top: a node fed a flow from outside goes to the top row, and every
+    node in the columns that line crosses goes under it.
     Returns {name: top}, top row at 0."""
     ci = {k: i for i, c in enumerate(cols) for k in c}
-    ins, outs, through = {k: [] for k in S}, {k: [] for k in S}, {}
+    ins, outs, through, edge, pin = {k: [] for k in S}, {k: [] for k in S}, {}, {}, {}
     for l in tree.links:
         a, b_ = l.from_node.name, l.to_node.name
-        if a in S and b_ in S and a != b_ and not l.is_muted:
+        if a == b_ or l.is_muted:
+            continue
+        if (a in S) != (b_ in S) and l.from_socket.type in FLOW_TYPES:
+            if b_ in S:                                # (node, socket offset, columns crossed: lo < i < hi)
+                edge[(b_, l.to_socket.identifier)] = (b_, _in_y(tree.nodes[b_], l.to_socket.identifier), -1, ci[b_])
+                pin[b_] = 0.0
+            else:
+                edge[(a, l.from_socket.identifier)] = (a, _out_y(tree.nodes[a], l.from_socket.identifier), ci[a],
+                                                       len(cols))
+        if a in S and b_ in S:
             na, nb = tree.nodes[a], tree.nodes[b_]
             d = _out_y(na, l.from_socket.identifier) - _in_y(nb, l.to_socket.identifier)
             flow = l.from_socket.type in FLOW_TYPES
@@ -476,18 +488,20 @@ def _align_rows(tree, cols, S):
                 off = _out_y(na, l.from_socket.identifier)
                 through[key] = (a, off, ci[a], max(ci[b_], through.get(key, (0, 0, 0, 0))[3]))
     hs = {k: _h(tree.nodes[k]) for c in cols for k in c}
-    return _sweep(cols, ins, outs, hs, GAP_Y,
-                  lambda i, top: {top[a] - off for a, off, lo, hi in through.values() if lo < i < hi})
+    def rows(i, top):
+        return ({(top[k] - off, False) for k, off, lo, hi in through.values() if lo < i < hi}
+                | {(top[k] - off, True) for k, off, lo, hi in edge.values() if lo < i < hi})
+    return _sweep(cols, ins, outs, hs, GAP_Y, rows, pin=pin)
 
 
-def _sweep(cols, ins, outs, hs, gap, rows=None, main=()):
+def _sweep(cols, ins, outs, hs, gap, rows=None, main=(), pin=None):
     """Tops for the items of `cols` (lists, left to right, each in its top-down order). ins[k] / outs[k]:
     [(other item, d, flow)], the link straight when top[target] = top[source] - d. Each item moves to its preferred
     link (a flow link first, else the median; items fed by nothing follow what they feed), as close as the column
-    order and gaps allow; a few passes left to right let the moves settle. rows(column index, top): heights that
-    must stay clear in that column. Items in `main` follow links to other `main` items when they have some, and
-    win over the others when the column order makes them compete.
-    Returns {item: top}, the highest at 0."""
+    order and gaps allow; a few passes left to right let the moves settle. rows(column index, top): [(height, ceiling)]
+    that must stay clear in that column; every item goes under a ceiling. Items in `main` follow links to other
+    `main` items when they have some, and win over the others when the column order makes them compete. pin:
+    {item: wanted top} that wins the same way. Returns {item: top}, the highest at 0."""
     top = {}
     for c in cols:
         y = 0.0
@@ -498,18 +512,25 @@ def _sweep(cols, ins, outs, hs, gap, rows=None, main=()):
         for i, c in enumerate(cols):
             want, wt = [], []
             for k in c:
+                if pin and k in pin:
+                    want.append(pin[k])
+                    wt.append(1e3)
+                    continue
                 ii = (k in main and [x for x in ins[k] if x[0] in main]) or ins[k]
                 oo = (k in main and [x for x in outs[k] if x[0] in main]) or outs[k]
                 cand = [(f, top[a] - d) for a, d, f in ii] or [(f, top[b_] + d) for b_, d, f in oo]
                 vs = sorted(v for f, v in cand if f) or sorted(v for _, v in cand)
                 want.append(vs[(len(vs) - 1) // 2] if vs else top[k])
                 wt.append((1e3 if k in main else 1.0) if vs else 1e-3)
-            # the clear rows are zero-height items that hold their place (items whose wanted middle is above a row
-            # stay above it)
+            # the clear rows are zero-height items that hold their place (ceilings on top; items whose wanted middle
+            # is above another row stay above it)
             items = [(k, w, t, hs[k]) for k, w, t in zip(c, want, wt)]
-            for y in sorted(rows(i, top) if rows else (), reverse=True):
-                j = next((j for j, it in enumerate(items) if it[1] - it[3] * 0.5 < y), len(items))
+            n0 = 0
+            for y, ceil in sorted(rows(i, top) if rows else (), key=lambda r: (not r[1], -r[0])):
+                j = n0 if ceil else next((j for j in range(n0, len(items)) if items[j][1] - items[j][3] * 0.5 < y),
+                                         len(items))
                 items.insert(j, (None, y, 1e6, 0.0))
+                n0 += ceil
             ys = _stack([it[1] for it in items], [it[2] for it in items], [it[3] for it in items], gap)
             for it, y in zip(items, ys):
                 if it[0] is not None:
@@ -838,6 +859,38 @@ def _thin_reroutes(tree, only=None):
             changed = True
 
 
+def _snap_to_grid(tree, only=None):
+    """Put the nodes on the editor's snapping grid, so moving one with snapping on doesn't jump it. Socket rows aren't
+    on the grid, so a straight link can't stay exactly straight: a node on a straight link first moves with the node
+    feeding it, then rounds, which keeps each link within half a grid step. Reroutes move with what feeds them."""
+    order = _graph(tree, only)[3]
+    dy = {}
+    for k in order:
+        n = tree.nodes[k]
+        x, y = _abs_loc(n)
+        lead = None
+        for s_ in n.inputs:
+            for l in s_.links:
+                p = l.from_node
+                if p.name not in dy:
+                    continue
+                if n.bl_idname == 'NodeReroute':
+                    lead = p.name
+                    break
+                py = _abs_loc(p)[1] - dy[p.name]               # where p was before it was snapped
+                gap = abs(py - _out_y(p, l.from_socket.identifier) - (y - _in_y(n, s_.identifier)))
+                if gap < 1 and (lead is None or l.from_socket.type in FLOW_TYPES):
+                    lead = p.name
+        shift = dy[lead] if lead else 0.0
+        if n.bl_idname == 'NodeReroute':
+            dy[k] = shift
+            _set_loc(n, x, y + shift)
+        else:
+            ny = round((y + shift) / GRID) * GRID
+            dy[k] = ny - y
+            _set_loc(n, round(x / GRID) * GRID, ny)
+
+
 def _drop_frames(tree, only=None):
     """Remove the frames (only=None), or take the `only` nodes out of their frames and remove the frames left empty."""
     touched = set()
@@ -1112,6 +1165,7 @@ def layout_clusters(tree, clusters=None, frames=True, split_inputs=True, keep_fr
             if n.bl_idname != 'NodeFrame':
                 x, y = _abs_loc(n)
                 _set_loc(n, x + anchor[0] - x0, y + anchor[1] - y0)
+    _snap_to_grid(tree, only)
     return {"clusters": len(clusters), "main": main, "lanes": lane}
 
 
