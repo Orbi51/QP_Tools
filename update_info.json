@@ -1,7 +1,7 @@
 {
     "addon": {
-        "version": "2.5.5",
-        "changelog": "- Cluster Layout: links carrying Image, Menu, Shader, Bundle or Closure sockets are no longer routed through reroutes. An Image reroute in a shader group made every group node using it lose all its sockets (Blender 5.2); these links now go straight to their target",
-        "download_url": "https://github.com/Orbi51/QP_Tools/releases/download/v2.5.5/QP_Tools_V2.5.5.zip"
+        "version": "2.5.6",
+        "changelog": "- Cluster Layout: links skipping one column connect directly instead of through a reroute\n- Cluster Layout: nodes and clusters line up so links run straight; the main Geometry/Shader line runs along the top of each cluster, kept clear of nodes, with field nodes hanging just under it\n- Cluster Layout: nodes land on the snapping grid, so moving one with snapping on no longer jumps it\n- Cluster Layout: Group Input nodes hide unused sockets on every input node",
+        "download_url": "https://github.com/Orbi51/QP_Tools/releases/download/v2.5.6/QP_Tools_V2.5.6.zip"
     }
 }
