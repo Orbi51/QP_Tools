@@ -34,6 +34,7 @@ NO_REROUTE = {'NodeSocketImage', 'NodeSocketMenu', 'NodeSocketShader', 'NodeSock
 SOCK_Y0, SOCK_DY = 33.5, 20.6    # first output socket below the node top, spacing (view units, measured in 5.2)
 SOCK_BOT = 16.0                  # last input socket above the node bottom (measured in 5.2)
 GRID = 20.0                      # node snapping grid (absolute locations, measured in 5.2)
+MIN_CLEAR = 8.0                  # smallest gap left between two nodes after snapping
 _SCALE = [1.0]                   # node.dimensions / view units (the UI scale), set per tree by _measure_scale
 
 
@@ -90,20 +91,68 @@ def _out_y(n, ident):
     return SOCK_Y0 + SOCK_DY * len(above)
 
 
+_BASE_PROPS = []                 # RNA properties every node has (filled on first use)
+_SHOWN_POINTERS = {'node_tree', 'image', 'object', 'collection', 'material', 'font'}
+
+
+def _buttons(n):
+    """The node's own settings, each drawn as a button row (dropdown, checkbox, data-block selector). An upper bound:
+    some only show for some modes."""
+    if not _BASE_PROPS:
+        for cls in (bpy.types.Node, bpy.types.NodeInternal, bpy.types.ShaderNode, bpy.types.GeometryNode,
+                    bpy.types.FunctionNode, bpy.types.CompositorNode):
+            _BASE_PROPS.extend(cls.bl_rna.properties.keys())
+    return sum(1 for p in n.bl_rna.properties if p.identifier not in _BASE_PROPS and (
+        (p.type in ('ENUM', 'BOOLEAN', 'INT', 'FLOAT', 'STRING') and not p.is_readonly)
+        or (p.type == 'POINTER' and p.identifier in _SHOWN_POINTERS)))
+
+
+# Extra height of the widgets some node types draw (curve editors, color ramp, color picker...), measured in 5.2
+_WIDGET = {'ShaderNodeFloatCurve': 184, 'ShaderNodeRGBCurve': 184, 'ShaderNodeVectorCurve': 184,
+           'CompositorNodeCurveRGB': 184, 'CompositorNodeCurveVec': 184, 'ShaderNodeValToRGB': 106,
+           'CompositorNodeValToRGB': 106, 'ShaderNodeRGB': 120, 'CompositorNodeRGB': 120, 'ShaderNodeNormal': 40,
+           'CompositorNodeNormal': 40, 'ShaderNodeTexImage': 48, 'ShaderNodeTexEnvironment': 48,
+           'ShaderNodeVolumeCoefficients': 64}
+_DRAWN = {}                      # node signature -> height of a drawn node with it, filled once per layout run
+
+
+def _sig(n):
+    return (n.bl_idname, getattr(getattr(n, 'node_tree', None), 'name', None), getattr(n, 'image', None) is not None,
+            tuple(_rows(s) for s in n.inputs if s.enabled and not s.hide),
+            sum(1 for s in n.outputs if s.enabled and not s.hide))
+
+
+def _collect_drawn():
+    """Heights of the nodes Blender has drawn, anywhere in the file, by signature: an undrawn node with the same
+    type and sockets (a nested group laid out unseen) takes its real height instead of an estimate."""
+    _DRAWN.clear()
+    trees = list(bpy.data.node_groups) + [m.node_tree for m in bpy.data.materials if m.node_tree]
+    for t in trees:
+        for n in t.nodes:
+            if n.hide or n.bl_idname in ('NodeReroute', 'NodeFrame') or n.dimensions[1] <= 1 or n.width <= 1:
+                continue
+            k = _sig(n)
+            h = n.dimensions[1] / (n.dimensions[0] / n.width)
+            _DRAWN[k] = max(h, _DRAWN.get(k, 0.0))
+
+
 def _h(n):
+    """Node height in view units: the drawn size; for a node Blender hasn't drawn yet (a nested group laid out
+    unseen) the height of a drawn node with the same type and sockets, else an estimate fitted on drawn 5.2 nodes
+    (within a few units, or too tall rather than too short)."""
     if getattr(n, "dimensions", None) and n.dimensions[1] > 1:
         return n.dimensions[1] / _SCALE[0]
     if n.bl_idname == 'NodeReroute':
         return 20
+    if n.hide:                   # collapsed nodes grow with their socket count
+        vis = max(sum(1 for s in n.inputs if s.enabled and not s.hide),
+                  sum(1 for s in n.outputs if s.enabled and not s.hide))
+        return max(32.0, 10.0 * vis + 6)
+    if _sig(n) in _DRAWN:
+        return _DRAWN[_sig(n)]
     rows = sum(1 for s in n.outputs if s.enabled and not s.hide)
-    for s in n.inputs:
-        if not s.enabled or s.hide:
-            continue
-        rows += 1
-        if not s.is_linked and s.type == 'VECTOR' and not s.hide_value:
-            rows += 2
-    props = 1 if any(p in n.bl_rna.properties for p in ("data_type", "operation", "domain", "mode")) else 0
-    return 36 + 22 * (rows + props)
+    rows += sum(_rows(s) for s in n.inputs if s.enabled and not s.hide)
+    return 32 + SOCK_DY * rows + 24 * _buttons(n) + _WIDGET.get(n.bl_idname, 0)
 
 
 def _w(n):
@@ -867,12 +916,16 @@ def _thin_reroutes(tree, only=None):
 
 def _snap_to_grid(tree, only=None):
     """Put the nodes on the editor's snapping grid, so moving one with snapping on doesn't jump it. Socket rows aren't
-    on the grid, so a straight link can't stay exactly straight: a node on a straight link first moves with the node
-    feeding it, then rounds, which keeps each link within half a grid step. Reroutes move with what feeds them."""
+    on the grid, so a straight link can't stay exactly straight: a node takes the grid line next to it (above or below)
+    that best follows the shift of the node feeding it on a straight link, so links stay close to straight and
+    shifts don't add up along a chain. Nodes that end up too close to the node above them move down by whole steps.
+    Reroutes move with what feeds them."""
     order = _graph(tree, only)[3]
-    dy = {}
+    dy, real = {}, []
     for k in order:
         n = tree.nodes[k]
+        if n.bl_idname == 'NodeReroute':
+            continue
         x, y = _abs_loc(n)
         lead = None
         for s_ in n.inputs:
@@ -880,21 +933,37 @@ def _snap_to_grid(tree, only=None):
                 p = l.from_node
                 if p.name not in dy:
                     continue
-                if n.bl_idname == 'NodeReroute':
-                    lead = p.name
-                    break
                 py = _abs_loc(p)[1] - dy[p.name]               # where p was before it was snapped
                 gap = abs(py - _out_y(p, l.from_socket.identifier) - (y - _in_y(n, s_.identifier)))
                 if gap < 1 and (lead is None or l.from_socket.type in FLOW_TYPES):
                     lead = p.name
-        shift = dy[lead] if lead else 0.0
+        lo = (y // GRID) * GRID
+        want = y + (dy[lead] if lead else 0.0)
+        ny = min((lo, lo + GRID), key=lambda g: (abs(g - want), -g))
+        dy[k] = ny - y
+        _set_loc(n, round(x / GRID) * GRID, ny)
+        real.append(n)
+    placed = []                                        # top to bottom: push each node under the ones it would touch
+    for n in sorted(real, key=lambda n: -_abs_loc(n)[1]):
+        x, y = _abs_loc(n)
+        w = _w(n)
+        moved = True
+        while moved:
+            moved = False
+            for px, py, pw, ph in placed:
+                if px < x + w and x < px + pw and py - ph - MIN_CLEAR < y <= py + 1e-3:
+                    ny = ((py - ph - MIN_CLEAR) // GRID) * GRID
+                    dy[n.name] += ny - y
+                    y, moved = ny, True
+        _set_loc(n, x, y)
+        placed.append((x, y, w, _h(n)))
+    for k in order:
+        n = tree.nodes[k]
         if n.bl_idname == 'NodeReroute':
-            dy[k] = shift
-            _set_loc(n, x, y + shift)
-        else:
-            ny = round((y + shift) / GRID) * GRID
-            dy[k] = ny - y
-            _set_loc(n, round(x / GRID) * GRID, ny)
+            src = n.inputs[0].links[0].from_node.name if n.inputs[0].links else None
+            dy[k] = dy.get(src, 0.0)
+            x, y = _abs_loc(n)
+            _set_loc(n, x, y + dy[k])
 
 
 def _drop_frames(tree, only=None):
@@ -1094,6 +1163,7 @@ def layout_clusters(tree, clusters=None, frames=True, split_inputs=True, keep_fr
     (they are removed and the clusters are found from the graph).
     only: node names to lay out (the rest of the tree is left alone); the result keeps their top-left corner."""
     _measure_scale(tree)
+    _collect_drawn()
     anchor = None
     if only is not None:
         only = {k for k in only if k in tree.nodes and tree.nodes[k].bl_idname != 'NodeFrame'}
