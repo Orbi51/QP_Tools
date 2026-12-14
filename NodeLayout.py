@@ -35,6 +35,7 @@ SOCK_Y0, SOCK_DY = 33.5, 20.6    # first output socket below the node top, spaci
 SOCK_BOT = 16.0                  # last input socket above the node bottom (measured in 5.2)
 GRID = 20.0                      # node snapping grid (absolute locations, measured in 5.2)
 MIN_CLEAR = 8.0                  # smallest gap left between two nodes after snapping
+ALIGN_TOL = 4 * SOCK_DY          # a field link may bend this much so its nodes share a top (no staircase)
 _SCALE = [1.0]                   # node.dimensions / view units (the UI scale), set per tree by _measure_scale
 
 
@@ -538,9 +539,9 @@ def _align_rows(tree, cols, S):
                 off = _out_y(na, l.from_socket.identifier)
                 through[key] = (a, off, ci[a], max(ci[b_], through.get(key, (0, 0, 0, 0))[3]))
     hs = {k: _h(tree.nodes[k]) for c in cols for k in c}
-    def rows(i, top):
+    def rows(i, top):                  # only a line at the top row is the main line; lower ones just stay clear
         return ({(top[k] - off, False) for k, off, lo, hi in through.values() if lo < i < hi}
-                | {(top[k] - off, True) for k, off, lo, hi in edge.values() if lo < i < hi})
+                | {(top[k] - off, top[k] > -1.0) for k, off, lo, hi in edge.values() if lo < i < hi})
     # field nodes hang from what they use them (the flow node on the main line), flow nodes follow what feeds them
     pull = {k for k in S if not _is_flow(tree.nodes[k])}
     return _sweep(cols, ins, outs, hs, GAP_Y, rows, pin=pin, pull=pull)
@@ -571,21 +572,37 @@ def _sweep(cols, ins, outs, hs, gap, rows=None, main=(), pin=None, pull=()):
                     continue
                 ii = (k in main and [x for x in ins[k] if x[0] in main]) or ins[k]
                 oo = (k in main and [x for x in outs[k] if x[0] in main]) or outs[k]
-                up = [(f, top[a] - d) for a, d, f in ii]
-                down = [(f, top[b_] + d) for b_, d, f in oo]
+                up = [(f, top[a] - d, top[a]) for a, d, f in ii]
+                down = [(f, top[b_] + d, top[b_]) for b_, d, f in oo]
                 cand = (down or up) if k in pull else (up or down)
-                vs = sorted(v for f, v in cand if f) or sorted(v for _, v in cand)
-                want.append(vs[(len(vs) - 1) // 2] if vs else top[k])
+                vs = sorted((v, r) for f, v, r in cand if f)
+                if not vs:                     # field links: share the other node's top when that bends them little
+                    vs = sorted((r if abs(v - r) <= ALIGN_TOL else v, r) for _, v, r in cand)
+                want.append(vs[(len(vs) - 1) // 2][0] if vs else top[k])
                 wt.append((1e3 if k in main else 1.0) if vs else 1e-3)
-            # the clear rows are zero-height items that hold their place (ceilings on top; items whose wanted middle
-            # is above another row stay above it)
-            items = [(k, w, t, hs[k]) for k, w, t in zip(c, want, wt)]
-            n0 = 0
-            for y, ceil in sorted(rows(i, top) if rows else (), key=lambda r: (not r[1], -r[0])):
-                j = n0 if ceil else next((j for j in range(n0, len(items)) if items[j][1] - items[j][3] * 0.5 < y),
-                                         len(items))
-                items.insert(j, (None, y, 1e6, 0.0))
-                n0 += ceil
+            # the clear rows are zero-height items that hold their place: every item goes in a slot between two rows,
+            # under all the ceilings, above the rows below its wanted middle; an item that doesn't fit in its slot
+            # moves down to the next one (else the stacking would move the rows instead and put it on a line)
+            rs = sorted(rows(i, top) if rows else (), key=lambda r: -r[0])
+            lowest = min((y for y, ceil in rs if ceil), default=None)
+            first = sum(1 for y, _ in rs if lowest is not None and y >= lowest)
+            slot, prev = [], first
+            for k, w in zip(c, want):
+                prev = max(prev, sum(1 for y, _ in rs if y > w - hs[k] * 0.5))
+                slot.append(prev)
+            for j in range(len(rs)):
+                room = (rs[j - 1][0] if j else float('inf')) - rs[j][0]
+                while True:
+                    inside = [n for n, s in enumerate(slot) if s == j]
+                    if not inside or sum(hs[c[n]] + gap for n in inside) + gap <= room:
+                        break
+                    for n in range(inside[-1], len(slot)):
+                        slot[n] = max(slot[n], j + 1)
+            items = []
+            for j in range(len(rs) + 1):
+                items += [(k, w, t, hs[k]) for k, w, t, s in zip(c, want, wt, slot) if s == j]
+                if j < len(rs):
+                    items.append((None, rs[j][0], 1e6, 0.0))
             ys = _stack([it[1] for it in items], [it[2] for it in items], [it[3] for it in items], gap)
             for it, y in zip(items, ys):
                 if it[0] is not None:
