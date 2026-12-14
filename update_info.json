@@ -1,7 +1,7 @@
 {
     "addon": {
-        "version": "2.5.7",
-        "changelog": "- Cluster Layout: no more overlapping nodes after laying out a full tree (nested groups not yet drawn got node heights that were too short, mainly Color Ramp, curves, image textures and collapsed nodes)\n- Cluster Layout: grid snapping no longer drifts along a chain and always leaves a small gap between stacked nodes",
-        "download_url": "https://github.com/Orbi51/QP_Tools/releases/download/v2.5.7/QP_Tools_V2.5.7.zip"
+        "version": "2.5.8",
+        "changelog": "- Cluster Layout: less staircasing; nodes next to each other line up when a value link only needs a small bend\n- Cluster Layout: nodes no longer sink far below the main line\n- Cluster Layout: a Group Input feeding several columns inside a cluster is split into one per column (showing only the sockets it uses), removing most long reroute chains",
+        "download_url": "https://github.com/Orbi51/QP_Tools/releases/download/v2.5.8/QP_Tools_V2.5.8.zip"
     }
 }
