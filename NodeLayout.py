@@ -3,8 +3,8 @@
 Each geometry (or shader) step sits with the field nodes that feed it in a compact block; blocks follow the flow
 left to right with wider gaps, each in a labelled frame. A big block made of several steps (typically a kept
 frame) is laid out the same way inside, its steps in nested sub-frames; other big blocks are split into the parts
-that each feed one node. Every link goes left to right; inside a block nodes move up or down so their links run
-straight where they can, and links that skip two or more columns get reroutes so they never run behind nodes. Existing frames are kept as clusters (Keep Frames), existing reroutes are replaced, so running
+that each feed one node. Every link goes left to right; nodes (and whole clusters, the main chain first) move up or
+down so their links run straight where they can, and links that skip two or more columns get reroutes so they never run behind nodes. Existing frames are kept as clusters (Keep Frames), existing reroutes are replaced, so running
 it again gives the same result. Each cluster gets its own Group Input showing only the sockets it uses.
 Works on geometry, shader and other node trees.
 """
@@ -435,13 +435,13 @@ def _entry_chain(tree, order, S, preds):
     return fixed
 
 
-def _stack(want, wt, hs):
+def _stack(want, wt, hs, gap=GAP_Y):
     """Tops closest to `want` (weighted least squares) that keep the column order with GAP_Y between nodes. With
     z = top + (heights and gaps above), the order constraint is just z non-increasing: pool adjacent violators."""
     off, s = [], 0.0
     for h in hs:
         off.append(s)
-        s += h + GAP_Y
+        s += h + gap
     pools = []                                         # [total weight, weighted mean, count]
     for t, w in zip((v + o for v, o in zip(want, off)), wt):
         pools.append([w, t, 1])
@@ -458,8 +458,11 @@ def _stack(want, wt, hs):
 def _align_rows(tree, cols, S):
     """Node tops in each column: every node moves to where its main link runs straight (the link from the node
     feeding it, a flow link if it has one, else the median of its links; a node fed by nothing in the block lines
-    up with what it feeds), as close to that as the column order and gaps allow. Returns {name: top}, top row at 0."""
-    ins, outs = {k: [] for k in S}, {k: [] for k in S}
+    up with what it feeds), as close to that as the column order and gaps allow. A flow link that crosses columns
+    keeps its row clear in them, so it runs straight instead of dipping under the nodes in its way.
+    Returns {name: top}, top row at 0."""
+    ci = {k: i for i, c in enumerate(cols) for k in c}
+    ins, outs, through = {k: [] for k in S}, {k: [] for k in S}, {}
     for l in tree.links:
         a, b_ = l.from_node.name, l.to_node.name
         if a in S and b_ in S and a != b_ and not l.is_muted:
@@ -468,25 +471,74 @@ def _align_rows(tree, cols, S):
             flow = l.from_socket.type in FLOW_TYPES
             ins[b_].append((a, d, flow))               # straight when top[b] = top[a] - d
             outs[a].append((b_, d, flow))
+            if flow and ci[b_] - ci[a] > 1:            # one row per source socket, up to its farthest target
+                key = (a, l.from_socket.identifier)
+                off = _out_y(na, l.from_socket.identifier)
+                through[key] = (a, off, ci[a], max(ci[b_], through.get(key, (0, 0, 0, 0))[3]))
     hs = {k: _h(tree.nodes[k]) for c in cols for k in c}
+    return _sweep(cols, ins, outs, hs, GAP_Y,
+                  lambda i, top: {top[a] - off for a, off, lo, hi in through.values() if lo < i < hi})
+
+
+def _sweep(cols, ins, outs, hs, gap, rows=None, main=()):
+    """Tops for the items of `cols` (lists, left to right, each in its top-down order). ins[k] / outs[k]:
+    [(other item, d, flow)], the link straight when top[target] = top[source] - d. Each item moves to its preferred
+    link (a flow link first, else the median; items fed by nothing follow what they feed), as close as the column
+    order and gaps allow; a few passes left to right let the moves settle. rows(column index, top): heights that
+    must stay clear in that column. Items in `main` follow links to other `main` items when they have some, and
+    win over the others when the column order makes them compete.
+    Returns {item: top}, the highest at 0."""
     top = {}
     for c in cols:
         y = 0.0
         for k in c:
             top[k] = y
-            y -= hs[k] + GAP_Y
+            y -= hs[k] + gap
     for _ in range(3):
-        for c in cols:
+        for i, c in enumerate(cols):
             want, wt = [], []
             for k in c:
-                cand = [(f, top[a] - d) for a, d, f in ins[k]] or [(f, top[b_] + d) for b_, d, f in outs[k]]
+                ii = (k in main and [x for x in ins[k] if x[0] in main]) or ins[k]
+                oo = (k in main and [x for x in outs[k] if x[0] in main]) or outs[k]
+                cand = [(f, top[a] - d) for a, d, f in ii] or [(f, top[b_] + d) for b_, d, f in oo]
                 vs = sorted(v for f, v in cand if f) or sorted(v for _, v in cand)
                 want.append(vs[(len(vs) - 1) // 2] if vs else top[k])
-                wt.append(1.0 if vs else 1e-3)
-            for k, y in zip(c, _stack(want, wt, [hs[k] for k in c])):
-                top[k] = y
+                wt.append((1e3 if k in main else 1.0) if vs else 1e-3)
+            # the clear rows are zero-height items that hold their place (items whose wanted middle is above a row
+            # stay above it)
+            items = [(k, w, t, hs[k]) for k, w, t in zip(c, want, wt)]
+            for y in sorted(rows(i, top) if rows else (), reverse=True):
+                j = next((j for j, it in enumerate(items) if it[1] - it[3] * 0.5 < y), len(items))
+                items.insert(j, (None, y, 1e6, 0.0))
+            ys = _stack([it[1] for it in items], [it[2] for it in items], [it[3] for it in items], gap)
+            for it, y in zip(items, ys):
+                if it[0] is not None:
+                    top[it[0]] = y
     y0 = max(top.values(), default=0.0)
     return {k: y - y0 for k, y in top.items()}
+
+
+def _align_blocks(tree, blocks, cid, ccol, by_col, gap, main):
+    """Tops of the cluster blocks: like _align_rows one level up, over the links between neighbouring cluster
+    columns and the other links drawn directly (links that skip columns run on lanes, at no fixed height, except the
+    ones _arrange can't reroute). The main chain follows itself first, so a side branch can't pull it off its row."""
+    ins, outs = {i: [] for i in ccol}, {i: [] for i in ccol}
+    for l in tree.links:
+        a, b_ = l.from_node.name, l.to_node.name
+        if a not in cid or b_ not in cid or l.is_muted or ccol[cid[b_]] <= ccol[cid[a]]:
+            continue
+        direct = tree.nodes[a].bl_idname == 'NodeGroupInput' or l.from_socket.bl_idname in NO_REROUTE
+        if ccol[cid[b_]] - ccol[cid[a]] > 1 and not direct:
+            continue
+        i, j = cid[a], cid[b_]
+        if a not in blocks[i][0] or b_ not in blocks[j][0]:
+            continue
+        sa = blocks[i][0][a][1] - _out_y(tree.nodes[a], l.from_socket.identifier)
+        sb = blocks[j][0][b_][1] - _in_y(tree.nodes[b_], l.to_socket.identifier)
+        flow = l.from_socket.type in FLOW_TYPES
+        ins[j].append((i, sb - sa, flow))
+        outs[i].append((j, sb - sa, flow))
+    return _sweep([by_col[c] for c in sorted(by_col)], ins, outs, {i: blocks[i][2] for i in ccol}, gap, main=main)
 
 
 def _layout_block(tree, ms, preds, succs, reroutes=True):
@@ -889,16 +941,20 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
         nxt = [ccol[s] for s in cs[i] if ccol[s] > ccol[i]]
         if nxt:
             ccol[i] = min(nxt) - 1
-    # main chain: clusters on the path ending at the sink
+    # main chain: the longest chain of flow clusters ending at the sink
+    isflow = {i: any(_is_flow(tree.nodes[k]) for k in ms) for i, (_, ms) in enumerate(clusters)}
+    depth = {}
+    for i in sorted(ccol, key=lambda i: (ccol[i], first[i])):
+        depth[i] = 1 + max((depth[p] for p in cp[i] if p in depth and isflow[p] and ccol[p] < ccol[i]), default=0)
     main = set()
     if sink in cid:
         cur = cid[sink]
         while cur not in main:                      # clusters need not be convex: guard against cycles
             main.add(cur)
-            flow_p = [p for p in cp[cur] if p not in main and any(_is_flow(tree.nodes[k]) for k in clusters[p][1])]
+            flow_p = [p for p in cp[cur] if p not in main and isflow[p]]
             if not flow_p:
                 break
-            cur = max(flow_p, key=lambda p: ccol[p])
+            cur = max(flow_p, key=lambda p: (depth.get(p, 0), ccol[p]))
     ncol = max(ccol.values(), default=0) + 1
     colw = [0.0] * ncol
     for i, bl in enumerate(blocks):
@@ -910,19 +966,19 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
     by_col = {}
     for i in range(len(clusters)):
         by_col.setdefault(ccol[i], []).append(i)
+    for ids in by_col.values():
+        ids.sort(key=lambda i: (i not in main, first[i]))
+    top = _align_blocks(tree, blocks, cid, ccol, by_col, gap_y, main)
     loc, specs, H = {}, [], 0.0
     for c, ids in by_col.items():
-        ids.sort(key=lambda i: (i not in main, first[i]))
-        y = 0.0
         for i in ids:
             bl, w, h, nested = blocks[i]
-            ox, oy = colx[c] + (colw[c] - w) * 0.5 * (i not in main), y
+            ox, oy = colx[c] + (colw[c] - w) * 0.5 * (i not in main), top[i]
             for k, (lx, ly) in bl.items():
                 loc[k] = (ox + lx, oy + ly)
             if len(clusters[i][1]) > 1:
                 specs.append((clusters[i][0], list(bl), nested))
             H = max(H, h - oy)
-            y -= h + gap_y
     # links that skip cluster columns run on lanes above the clusters, through reroutes in the gaps. One lane per
     # source socket (its far targets branch off it). Shortest jumps first, each lane takes the lowest height above the
     # frames it crosses that no lane already uses over its stretch (it can slot under a higher lane once the lanes
@@ -942,8 +998,9 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
         jobs.append((hi - lo, lo, a, sid, ls))
     ctop = [0.0] * ncol                                    # top of each column: its first cluster's frame
     for c, ids in by_col.items():
+        ctop[c] = top[ids[0]]
         if frames and len(clusters[ids[0]][1]) > 1:
-            ctop[c] = FRAME_TOP + SUB_FRAME_TOP * _depth(blocks[ids[0]][3])
+            ctop[c] += FRAME_TOP + SUB_FRAME_TOP * _depth(blocks[ids[0]][3])
     used = {}                                              # gap -> heights of the lanes through it
     ys = set()
     for _, lo, a, sid, ls in sorted(jobs, key=lambda j: (j[0], j[1], j[2], j[3])):
