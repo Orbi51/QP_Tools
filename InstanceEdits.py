@@ -12,7 +12,7 @@ import bpy
 from mathutils import Matrix, Vector
 
 GROUP_NAME = ".QP_Instance Edits V01"
-GROUP_VERSION = 2   # 2: Follow Surface
+GROUP_VERSION = 3   # 2: Follow Surface; 3: follow the procedural instance the scatter makes now (offset, rotation)
 RAY_LENGTH = 1000.0
 MOD_NAME = "QP Instance Edits"
 ID_SPLIT = 65536          # id -> (floor(id / 65536), id mod 65536): both exact in a float, a 32-bit id is not
@@ -116,10 +116,13 @@ class _Builder:
         return n.outputs[0]
 
 
-def _follow_surface(g, gi, inst_in, boxes, edit_m):
-    """Snap each edit onto the surface: cast along the surface normal at the edit's original (procedural) place,
-    from the edited position, both ways, nearest hit wins. The edit keeps the procedural instance's offset from the
-    surface, and with Align to Surface it turns by the change of surface normal (the user's own tilt is kept)."""
+def _follow_surface(g, gi, inst_in, boxes, edit_m, box_key):
+    """Snap each edit onto the surface: cast along the surface normal at its procedural instance's place, from the
+    edited position, both ways, nearest hit wins. The procedural instance is the one the scatter makes NOW with the
+    same id (the recorded original only when the id is gone), so the edit keeps the offset from the surface the
+    scatter gives today. Align to Surface turns the edit by what turned its procedural instance since the edit was
+    made (e.g. the scatter now aligns to the terrain), then by the change of surface normal between the procedural
+    place and the new one. The user's own rotation and the scatter's jitter are kept."""
     X, Y = -1000, 1400
     so = g.node("GeometryNodeObjectInfo", X, Y, transform_space="RELATIVE")
     g.feed(so.inputs["Object"], g.sock(gi, "Surface Object", True))
@@ -139,9 +142,39 @@ def _follow_surface(g, gi, inst_in, boxes, edit_m):
     nrm = g.node("GeometryNodeInputNormal", X + 600, Y - 300).outputs[0]
 
     orig = g.named("qp_orig", "FLOAT4X4", X, Y - 600)
+    # the procedural instance with the same id, as the scatter makes it now
+    ci = g.node("GeometryNodeCaptureAttribute", X - 800, Y - 1200, domain="INSTANCE")
+    ci.capture_items.new("MATRIX", "Current")
+    g.feed(ci.inputs["Geometry"], inst_in)
+    g.feed(g.sock(ci, "Current"), g.node("GeometryNodeInstanceTransform", X - 1000, Y - 1300).outputs[0])
+    iid = g.node("GeometryNodeInputID", X - 1000, Y - 1400).outputs[0]
+    ikey = g.combine(g.imath("DIVIDE_FLOOR", iid, ID_SPLIT, X - 900, Y - 1400),
+                     g.imath("FLOORED_MODULO", iid, ID_SPLIT, X - 900, Y - 1500), KEY_Z, X - 700, Y - 1450)
+    i2p = g.node("GeometryNodeInstancesToPoints", X - 600, Y - 1200)
+    g.feed(i2p.inputs["Instances"], ci.outputs[0])
+    g.feed(i2p.inputs["Position"], ikey)
+    ipts = i2p.outputs[0]
+    sn = g.node("GeometryNodeSampleNearest", X - 400, Y - 1200, domain="POINT")
+    g.feed(sn.inputs["Geometry"], ipts)
+    g.feed(sn.inputs["Sample Position"], box_key)
+    kp = g.sample_index(ipts, g.node("GeometryNodeInputPosition", X - 400, Y - 1350).outputs[0], sn.outputs[0],
+                        "FLOAT_VECTOR", X - 200, Y - 1250)
+    alive = g.compare("FLOAT", "LESS_THAN", g.vmath("DISTANCE", kp, box_key, X, Y - 1250), MATCH_DIST, X + 100, Y - 1250)
+    cur = g.sample_index(ipts, g.sock(ci, "Current", True), sn.outputs[0], "FLOAT4X4", X - 200, Y - 1400)
+    bsw = g.node("GeometryNodeSwitch", X + 100, Y - 1100, input_type="MATRIX")
+    g.feed(bsw.inputs["Switch"], alive)
+    g.feed(bsw.inputs["False"], orig)
+    g.feed(bsw.inputs["True"], cur)
     st0 = g.node("FunctionNodeSeparateTransform", X + 200, Y - 600)
-    g.feed(st0.inputs[0], orig)
+    g.feed(st0.inputs[0], bsw.outputs[0])
     o_t = g.sock(st0, "Translation", True)
+    sto = g.node("FunctionNodeSeparateTransform", X + 200, Y - 1000)
+    g.feed(sto.inputs[0], orig)
+    inv = g.node("FunctionNodeInvertRotation", X + 400, Y - 1000)
+    g.feed(inv.inputs[0], g.sock(sto, "Rotation", True))
+    since = g.node("FunctionNodeRotateRotation", X + 600, Y - 1000, rotation_space="GLOBAL")   # current * orig^-1
+    g.feed(since.inputs["Rotation"], inv.outputs[0])
+    g.feed(since.inputs["Rotate By"], g.sock(st0, "Rotation", True))
     ste = g.node("FunctionNodeSeparateTransform", X + 200, Y - 800)
     g.feed(ste.inputs[0], edit_m)
     e_t = g.sock(ste, "Translation", True)
@@ -183,16 +216,21 @@ def _follow_surface(g, gi, inst_in, boxes, edit_m):
     h_p = pick(dp, up, Y - 500)
     n1 = g.vmath("NORMALIZE", pick(dn, un, Y - 700), None, X + 2000, Y - 700)
 
-    # rotation taking n0 to n1 (axis-angle; identity when the normals agree), only with Align to Surface
+    # rotation taking n0 to n1 (axis-angle; identity when the normals agree), after the procedural instance's own turn
     dot = g.vmath("DOT_PRODUCT", n0, n1, X + 2200, Y - 600)
     ang = g.math("ARCCOSINE", g.math("MINIMUM", g.math("MAXIMUM", dot, -1.0, X + 2300, Y - 600), 1.0, X + 2400, Y - 600),
                  0.0, X + 2500, Y - 600)
-    ang = g.math("MULTIPLY", ang, g.sock(gi, "Align to Surface", True), X + 2600, Y - 600)
     aa = g.node("FunctionNodeAxisAngleToRotation", X + 2800, Y - 700)
     g.feed(aa.inputs["Axis"], g.vmath("NORMALIZE", g.vmath("CROSS_PRODUCT", n0, n1, X + 2200, Y - 800), None,
                                       X + 2400, Y - 800))
     g.feed(aa.inputs["Angle"], ang)
-    R = aa.outputs[0]
+    both = g.node("FunctionNodeRotateRotation", X + 3000, Y - 800, rotation_space="GLOBAL")
+    g.feed(both.inputs["Rotation"], since.outputs[0])
+    g.feed(both.inputs["Rotate By"], aa.outputs[0])
+    asw = g.node("GeometryNodeSwitch", X + 3100, Y - 800, input_type="ROTATION")   # Align off: no turn at all
+    g.feed(asw.inputs["Switch"], g.sock(gi, "Align to Surface", True))
+    g.feed(asw.inputs["True"], both.outputs[0])
+    R = asw.outputs[0]
 
     def rot(v, y):
         n = g.node("FunctionNodeRotateVector", X + 3000, y)
@@ -316,7 +354,7 @@ def build_node_group():
     g.feed(m2p.inputs["Mesh"], g.sock(cap, "Geometry", True))
     g.feed(m2p.inputs["Selection"], ok)
     boxes = m2p.outputs[0]
-    boxes, cap_m = _follow_surface(g, gi, inst_in, boxes, cap_m)
+    boxes, cap_m = _follow_surface(g, gi, inst_in, boxes, cap_m, cap_k)
     keys_n = g.node("GeometryNodeSetPosition", 500, 300)
     g.feed(keys_n.inputs["Geometry"], boxes)
     g.feed(keys_n.inputs["Position"], cap_k)
@@ -792,7 +830,8 @@ def _diagonal(box):
 
 
 def classify_edits(edits, data):
-    """Per box: 'ok', 'orphan' (its id is no longer produced) or 'moved' (the id now belongs to another instance)."""
+    """Per box: 'ok', 'orphan' (its id is no longer produced), 'moved' (the id now belongs to an instance elsewhere)
+    or 'asset' (same place, but the scatter now puts another asset there, e.g. its collection was changed)."""
     by_id = {iid: k for k, iid in enumerate(data["ids"])}
     out = []
     for b in read_boxes(edits.data):
@@ -804,8 +843,10 @@ def classify_edits(edits, data):
         ref = data["refs"][ri] if 0 <= ri < len(data["refs"]) else None
         asset = _asset_of(edits, b)
         moved = (data["mats"][k].translation - b["orig"].translation).length
-        if (asset is not None and ref != asset) or moved > MOVED_FRACTION * _diagonal(b):
+        if moved > MOVED_FRACTION * _diagonal(b):
             out.append("moved")
+        elif asset is not None and ref != asset:
+            out.append("asset")
         else:
             out.append("ok")
     return out
@@ -819,24 +860,43 @@ def edit_status(target, context, data=None):
         return None
     data = data or procedural_instances(target, context)
     kinds = classify_edits(edits, data) if data and data["ids"] is not None else []
-    status = {"edits": len(kinds), "orphans": kinds.count("orphan"), "moved": kinds.count("moved")}
+    status = {"edits": len(kinds), "orphans": kinds.count("orphan"), "moved": kinds.count("moved"),
+              "assets": kinds.count("asset")}
     edits["qp_status"] = status
     return status
 
 
 def resync_edits(target, context, reach=1.0):
-    """Re-attach orphan / moved edits to the nearest free procedural instance of the same asset, within
-    reach x the asset's diagonal of where the edit's instance was. Edits keep their place. Returns (re-attached, left)."""
+    """Edits whose place now holds another asset take the scatter's new asset. Orphan / moved edits are re-attached to
+    the nearest free procedural instance of the same asset, within reach x the asset's diagonal of where the edit's
+    instance was. Edits keep their transform. Returns (re-attached or updated, left)."""
     import numpy as np
     mod = find_modifier(target)
     edits = get_modifier_input(mod, "Edits Object")
     data = procedural_instances(target, context)
     boxes = read_boxes(edits.data)
     kinds = classify_edits(edits, data)
+    adopted = 0
+    by_id = {iid: k for k, iid in enumerate(data["ids"])}
+    dg = context.evaluated_depsgraph_get()
+    for n, kind in enumerate(kinds):   # same place, new asset: take the scatter's asset, keep the edited transform
+        if kind != "asset":
+            continue
+        b, k = boxes[n], by_id[boxes[n]["id"]]
+        ri = data["ref_index"][k]
+        ref = data["refs"][ri] if 0 <= ri < len(data["refs"]) else None
+        edited = decode_box(b["corners"], b["bmin"], b["bsize"])
+        nb = make_box(b["id"], asset_index(edits, ref), edited, *reference_bounds(ref, dg))
+        nb["orig"] = data["mats"][k].copy()
+        boxes[n] = nb
+        kinds[n] = "ok"
+        adopted += 1
     todo = [n for n, kind in enumerate(kinds) if kind != "ok"]
     if not todo:
+        if adopted:
+            write_boxes(edits, boxes)
         edit_status(target, context, data)
-        return 0, 0
+        return adopted, 0
     claimed = {boxes[n]["id"] for n, kind in enumerate(kinds) if kind == "ok"}
     origins = np.array([tuple(m.translation) for m in data["mats"]], dtype=np.float64).reshape(-1, 3)
     refs = [data["refs"][ri] if 0 <= ri < len(data["refs"]) else None for ri in data["ref_index"]]
@@ -860,10 +920,10 @@ def resync_edits(target, context, reach=1.0):
         boxes[n]["orig"] = data["mats"][k].copy()
         claimed.add(iid)
         done_boxes.add(n)
-    if done_boxes:
+    if done_boxes or adopted:
         write_boxes(edits, boxes)
     edit_status(target, context, data)
-    return len(done_boxes), len(todo) - len(done_boxes)
+    return len(done_boxes) + adopted, len(todo) - len(done_boxes)
 
 
 def enter_box_edit(context, edits):
@@ -1134,8 +1194,8 @@ class QP_OT_instance_edits_finish(bpy.types.Operator):
             context.view_layer.objects.active = target
         if target is not None:
             st = edit_status(target, context)
-            if st and (st["orphans"] or st["moved"]):
-                r["detached"] = st["orphans"] + st["moved"]
+            if st and (st["orphans"] or st["moved"] or st.get("assets")):
+                r["detached"] = st["orphans"] + st["moved"] + st.get("assets", 0)
         msg = f"{r['kept']} edit(s) kept"
         if r.get("detached"):
             msg += f"; {r['detached']} no longer attached to their instance (Re-sync)"
@@ -1171,7 +1231,7 @@ class QP_OT_instance_edits_toggle(bpy.types.Operator):
 
 
 class QP_OT_instance_edits_check(bpy.types.Operator):
-    """Count edits whose instance is gone (orphans) or is now another instance (moved)"""
+    """Count edits whose instance is gone (orphans), is now another instance (moved) or has a new asset"""
     bl_idname = "qp.instance_edits_check"
     bl_label = "Check"
 
@@ -1183,12 +1243,13 @@ class QP_OT_instance_edits_check(bpy.types.Operator):
 
     def execute(self, context):
         st = edit_status(resolve_target(context.active_object), context)
-        self.report({"INFO"}, f"{st['edits']} edit(s): {st['orphans']} orphan(s), {st['moved']} moved")
+        self.report({"INFO"}, f"{st['edits']} edit(s): {st['orphans']} orphan(s), {st['moved']} moved, "
+                              f"{st.get('assets', 0)} with a new asset")
         return {"FINISHED"}
 
 
 class QP_OT_instance_edits_resync(bpy.types.Operator):
-    """Re-attach orphan / moved edits to the nearest free instance of the same asset (the edits do not move)"""
+    """Take the scatter's new asset where it changed; re-attach orphan / moved edits to the nearest free instance of the same asset (the edits do not move)"""
     bl_idname = "qp.instance_edits_resync"
     bl_label = "Re-sync"
     bl_options = {"REGISTER", "UNDO"}
@@ -1275,13 +1336,15 @@ class QP_PT_instance_edits(bpy.types.Panel):
         box = layout.box()
         row = box.row(align=True)
         if st:
-            bad = st["orphans"] + st["moved"]
+            bad = st["orphans"] + st["moved"] + st.get("assets", 0)
             row.label(text=f"{bad} detached" if bad else "All attached", icon="ERROR" if bad else "CHECKMARK")
         else:
             row.label(text="Not checked")
         row.operator(QP_OT_instance_edits_check.bl_idname, text="", icon="FILE_REFRESH")
-        if st and (st["orphans"] or st["moved"]):
+        if st and (st["orphans"] or st["moved"] or st.get("assets")):
             box.label(text=f"{st['orphans']} orphan(s), {st['moved']} moved")
+            if st.get("assets"):
+                box.label(text=f"{st['assets']} with a new asset in the scatter")
             box.operator(QP_OT_instance_edits_resync.bl_idname, icon="LINKED")
         self.draw_surface(layout, mod)
         if edits and edits.name not in context.view_layer.objects:
