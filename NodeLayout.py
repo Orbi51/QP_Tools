@@ -29,7 +29,7 @@ MIN_CLUSTER = 4
 FRAME_TOP, SUB_FRAME_TOP = 30.0, 38.0   # frame top above its top nodes; extra when the top row is a sub-frame (5.2)
 LANE_GAP = 26.0                        # lane above the frame / lane under it
 MAX_MERGED = 14
-STEP_GAP_X, STEP_GAP_Y = 400, 240   # between steps (layout_steps): clusters inside a step keep SUB_GAP
+STEP_GAP_X, STEP_GAP_Y = 240, 240   # between steps (layout_steps): clusters inside a step keep SUB_GAP
 MIN_STEP, MAX_STEP = 8, 30          # auto_steps: smaller steps join a neighbor, up to this size
 FLOW_TYPES = {'GEOMETRY', 'SHADER'}
 # reroutes of these types can break the tree (an Image reroute in a 5.2 shader group drops every socket of its group
@@ -1564,6 +1564,45 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
     return loc, max(x - gap_x, 0.0), H, specs, len(main), len(ys)
 
 
+CONSTANT_INPUTS = {'ShaderNodeValue', 'ShaderNodeRGB', 'FunctionNodeInputInt', 'FunctionNodeInputBool',
+                   'FunctionNodeInputVector', 'FunctionNodeInputColor', 'FunctionNodeInputString',
+                   'FunctionNodeInputRotation'}
+_SKIP_PROPS = {'rna_type', 'name', 'label', 'location', 'location_absolute', 'parent', 'select', 'width', 'height',
+               'dimensions', 'hide', 'mute', 'show_options', 'show_preview', 'show_texture', 'use_custom_color',
+               'color', 'type', 'bl_idname', 'bl_label', 'bl_description', 'bl_icon', 'bl_static_type',
+               'bl_width_default', 'bl_width_min', 'bl_width_max', 'bl_height_default', 'bl_height_min',
+               'bl_height_max', 'internal_links', 'inputs', 'outputs', 'is_active_output', 'warning_propagation'}
+
+
+def _copyable(n):
+    """An input node that reads a field (Index, Position, Named Attribute...): nothing linked into it, no
+    geometry out, not a group, not a constant the user tweaks for every use at once (Value, Integer...).
+    Copies of it cost nothing and give the same result."""
+    return (n.bl_idname not in CONSTANT_INPUTS and n.bl_idname not in ('NodeGroupInput', 'NodeReroute', 'NodeFrame')
+            and getattr(n, "node_tree", None) is None and n.outputs
+            and not any(s.is_linked for s in n.inputs)
+            and not any(o.type in FLOW_TYPES for o in n.outputs))
+
+
+def _copy_node(tree, n):
+    c = tree.nodes.new(n.bl_idname)
+    for p in n.bl_rna.properties:
+        if p.identifier not in _SKIP_PROPS and not p.is_readonly:
+            try:
+                setattr(c, p.identifier, getattr(n, p.identifier))
+            except (AttributeError, TypeError, ValueError):
+                pass
+    for a, b in zip(n.inputs, c.inputs):
+        if hasattr(a, "default_value"):
+            try:
+                b.default_value = a.default_value
+            except (AttributeError, TypeError, ValueError):
+                pass
+        b.hide = a.hide
+    c.label = n.label
+    return c
+
+
 def layout_clusters(tree, clusters=None, frames=True, split_inputs=True, keep_frames=True, only=None, steps=False):
     """Lay out `tree` in labelled clusters. clusters: [(label, [node names])] or None for auto_clusters().
     Existing reroutes are dissolved first (the layout adds its own), so running it again gives the same result
@@ -1621,6 +1660,32 @@ def layout_clusters(tree, clusters=None, frames=True, split_inputs=True, keep_fr
                     only.add(ng.name)
             for o in gi.outputs:
                 o.hide = bool(o.identifier) and not o.is_linked
+        for n in (nodes if steps else ()):              # steps: an input node read in several steps gets a copy
+            if n.name not in cid or not _copyable(n):   # in each, no wire across the tree
+                continue
+            by_cl = {}
+            for o in n.outputs:
+                for l in o.links:
+                    if l.to_node.name in cid:
+                        by_cl.setdefault(cid[l.to_node.name], []).append(l)
+            home = cid[n.name]
+            if home not in by_cl and by_cl:             # nothing reads it at home: it moves to its first reader
+                home = min(by_cl, key=lambda ci: min(pos.get(l.to_node.name, 0) for l in by_cl[ci]))
+                clusters[cid[n.name]][1].remove(n.name)
+                clusters[home][1].insert(0, n.name)
+                cid[n.name] = home
+            for ci, ls in by_cl.items():
+                if ci == home:
+                    continue
+                c = _copy_node(tree, n)
+                for l in ls:
+                    _relink(tree, l, next(o for o in c.outputs if o.identifier == l.from_socket.identifier))
+                for o, oc in zip(n.outputs, c.outputs):
+                    oc.hide = o.hide
+                clusters[ci][1].insert(0, c.name)
+                cid[c.name] = ci
+                if only is not None:
+                    only.add(c.name)
         nodes, preds, succs, order = _graph(tree, only)
         pos = {k: i for i, k in enumerate(order)}
         clusters = [(lab, sorted(ms, key=lambda k: pos[k])) for lab, ms in clusters]
@@ -1863,7 +1928,8 @@ class NODE_OT_qp_cluster_layout(Operator):
     )
     split_inputs: BoolProperty(
         name="Split Group Inputs",
-        description="One Group Input per cluster, showing only the sockets it uses",
+        description="One Group Input per cluster, showing only the sockets it uses. With Steps, an input node "
+                    "read in several steps (Index, Position, Named Attribute...) also gets a copy in each",
         default=True,
     )
 
