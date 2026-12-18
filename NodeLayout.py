@@ -29,6 +29,7 @@ MIN_CLUSTER = 4
 FRAME_TOP, SUB_FRAME_TOP = 30.0, 38.0   # frame top above its top nodes; extra when the top row is a sub-frame (5.2)
 LANE_GAP = 26.0                        # lane above the frame / lane under it
 MAX_MERGED = 14
+STEP_GAP_X, STEP_GAP_Y = 400, 240   # between steps (layout_steps): clusters inside a step keep SUB_GAP
 MIN_STEP, MAX_STEP = 8, 30          # auto_steps: smaller steps join a neighbor, up to this size
 FLOW_TYPES = {'GEOMETRY', 'SHADER'}
 # reroutes of these types can break the tree (an Image reroute in a 5.2 shader group drops every socket of its group
@@ -1612,8 +1613,9 @@ def layout_clusters(tree, clusters=None, frames=True, split_inputs=True, keep_fr
     if frames:                                                 # old frames are replaced
         _drop_frames(tree, only)
     outs = [n.name for n in nodes if n.bl_idname in ('NodeGroupOutput', 'ShaderNodeOutputMaterial')]
+    gx, gy = (STEP_GAP_X, STEP_GAP_Y) if steps else (CL_GAP_X, CL_GAP_Y + 40)
     loc, _, _, specs, main, lane = _arrange(tree, clusters, preds, succs, pos, only, frames,
-                                            CL_GAP_X, CL_GAP_Y + 40, outs[0] if outs else None)
+                                            gx, gy, outs[0] if outs else None)
     parent_of = {}
     if frames:
         _make_frames(tree, specs, None, 16, parent_of)
