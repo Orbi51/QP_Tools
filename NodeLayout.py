@@ -1459,9 +1459,9 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
     # far targets branch off it). Shortest jumps first, each lane runs straight at its source's height when that is
     # clear of the clusters it crosses and of the lanes already there, else at the clear height nearest its ends
     # (_lane_y): in a gap between clusters, under them, or over them.
-    if _V2[0]:                                          # steps mode: wires are routed once, on the finished
-        width = max(ox[i] + blocks[i][1] for i in ox)   # layout (_route)
-        return loc, width, H, specs, len(main), 0
+    if _V2[0]:                                          # a gap is just left of its column's first box
+        gapx = [min(ox[i] for i in by_col[c]) - gap_x * 0.5 for c in range(ncol)]
+        x = max(ox[i] + blocks[i][1] for i in ox) + gap_x
     else:
         gapx = [colx[c] - gap_x * 0.5 for c in range(ncol)]
     by_src = {}
@@ -1564,110 +1564,6 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
     return loc, max(x - gap_x, 0.0), H, specs, len(main), len(ys)
 
 
-def _route(tree, only=None):
-    """Wires on the finished layout (steps mode). A link whose drawn curve passes behind other nodes runs level from
-    its socket and turns into its target as late as the turn is clear (BEND_DX before it, or left of what is in the
-    way). The links of one output share that level run, each branching off where it turns. When the socket's height
-    is blocked, the run takes the clear height nearest its ends (_lane_y), turning off the socket as early as that
-    is clear, but only for links of DIRECT_BEND or more: a short link stays direct rather than dip. A reroute is
-    kept only if the routed path passes behind fewer nodes than the plain link. Returns the number of runs."""
-    rects = []
-    for n in tree.nodes:
-        if n.bl_idname in ('NodeFrame', 'NodeReroute'):
-            continue
-        x, y = _abs_loc(n)
-        rects.append((x, x + _w(n), y, y - _h(n), n.name))
-    m = 10.0
-
-    def behind(pts, skip):                              # nodes behind the curves through pts (Blender's noodle:
-        hit = set()                                     # level handles, half the run long)
-        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
-            near = [r for r in rects if r[4] not in skip and r[0] - m < max(x0, x1) and min(x0, x1) < r[1] + m
-                    and r[3] - m < max(y0, y1) and min(y0, y1) < r[2] + m]
-            if not near:
-                continue
-            h = (x1 - x0) * 0.5
-            for k in range(1, 16):
-                t = k / 16.0
-                u = 1.0 - t
-                x = u ** 3 * x0 + 3 * u * u * t * (x0 + h) + 3 * u * t * t * (x1 - h) + t ** 3 * x1
-                y = (u ** 3 + 3 * u * u * t) * y0 + (3 * u * t * t + t ** 3) * y1
-                hit.update(r[4] for r in near if r[0] - m < x < r[1] + m and r[3] - m < y < r[2] + m)
-        return hit
-
-    def out_pt(n, ident):
-        x, y = _abs_loc(n)
-        return x + _w(n), y - _out_y(n, ident)
-
-    def in_pt(n, ident):
-        x, y = _abs_loc(n)
-        return x, y - _in_y(n, ident)
-    by_src = {}
-    for l in tree.links:
-        a, b_ = l.from_node, l.to_node
-        if (l.is_muted or a.bl_idname in ('NodeReroute', 'NodeGroupInput') or b_.bl_idname == 'NodeReroute'
-                or l.from_socket.bl_idname in NO_REROUTE
-                or (only is not None and (a.name not in only or b_.name not in only))):
-            continue
-        by_src.setdefault((a.name, l.from_socket.identifier), []).append(l)
-    jobs = []
-    for (a, sid), ls in by_src.items():
-        sx, sy = out_pt(tree.nodes[a], sid)
-        ts = []
-        for l in ls:
-            tx, ty = in_pt(l.to_node, l.to_socket.identifier)
-            if tx - sx < 2 * BEND_DX:
-                continue
-            d = behind([(sx, sy), (tx, ty)], {a, l.to_node.name})
-            if d:
-                ts.append((tx, ty, l, d))
-        if ts:
-            jobs.append((max(t[0] for t in ts) - sx, a, sx, sy, ts))
-    segs, runs = [], 0
-    for _, a, sx, sy, ts in sorted(jobs, key=lambda j: (j[0], j[1])):
-        x_end = max(t[0] for t in ts)
-        skip = {a} | {t[2].to_node.name for t in ts}
-        spans = [(r[3] - m, r[2] + m) for r in rects if r[4] not in skip and r[0] < x_end - BEND_DX and sx < r[1]]
-        used = [y for x0, x1, y in segs if x0 < x_end and sx < x1]
-        ly = _lane_y(sy, [t[1] for t in ts], spans, used)
-        x1 = sx
-        if abs(ly - sy) > 1.0:
-            if x_end - sx < DIRECT_BEND:
-                continue
-            x1 = sx + BEND_DX                           # off the socket as early as the turn is clear
-            while x1 < x_end - BEND_DX and behind([(sx, sy), (x1, ly)], {a}):
-                x1 += BEND_STEP
-        plan = []
-        for tx, ty, l, d in sorted(ts, key=lambda t: t[0]):
-            bx = tx - BEND_DX
-            while bx > x1 + 1 and behind([(bx, ly), (tx, ty)], {l.to_node.name}):
-                bx -= BEND_STEP
-            bx = max(bx, x1)
-            path = ([(sx, sy)] + ([(x1, ly)] if x1 > sx else []) + [(bx, ly), (tx, ty)])
-            if len(behind(path, {a, l.to_node.name})) < len(d):
-                plan.append((bx, ty, l))
-        if not plan:
-            continue
-        src = next(o for o in tree.nodes[a].outputs if o.identifier == plan[0][2].from_socket.identifier)
-
-        def reroute(x, y, frm):
-            r = tree.nodes.new("NodeReroute")
-            _set_loc(r, x, y)
-            tree.links.new(frm, r.inputs[0])
-            if only is not None:
-                only.add(r.name)
-            return r.outputs[0]
-        prev = reroute(x1, ly, src) if x1 > sx else src
-        at = {}
-        for bx, ty, l in sorted(plan, key=lambda p: p[0]):
-            if round(bx) not in at:
-                at[round(bx)] = prev = reroute(bx, ly, prev)
-            _relink(tree, l, at[round(bx)])
-        segs.append((sx, max(p[0] for p in plan), ly))
-        runs += 1
-    return runs
-
-
 def layout_clusters(tree, clusters=None, frames=True, split_inputs=True, keep_frames=True, only=None, steps=False):
     """Lay out `tree` in labelled clusters. clusters: [(label, [node names])] or None for auto_clusters().
     Existing reroutes are dissolved first (the layout adds its own), so running it again gives the same result
@@ -1759,8 +1655,6 @@ def layout_clusters(tree, clusters=None, frames=True, split_inputs=True, keep_fr
                 x, y = _abs_loc(n)
                 _set_loc(n, x + anchor[0] - x0, y + anchor[1] - y0)
     _snap_to_grid(tree, only)
-    if steps:
-        lane = _route(tree, only)
     return {"clusters": len(clusters), "main": main, "lanes": lane}
 
 
