@@ -54,6 +54,7 @@ TRUNK_GAP = 40.0                 # trunks of different lanes in one gap keep thi
 DIRECT_BEND = 1200.0             # a direct link this long that changes height runs level and bends late
 BEND_DX = 160.0                  # a lane bends into its target this far before it, where nothing is in the way
 _SCALE = [1.0]                   # node.dimensions / view units (the UI scale), set per tree by _measure_scale
+_V2 = [False]                    # layout_clusters(steps=True): boxes placed by their real neighbors
 _SPLIT = [True]                  # split Group Inputs (layout_clusters' split_inputs), read by _layout_block
 
 
@@ -1400,6 +1401,13 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
     def ftop(i):
         return FRAME_TOP + SUB_FRAME_TOP * _depth(blocks[i][3]) if frames and len(clusters[i][1]) > 1 else 0.0
     ox = {i: colx[c] + (colw[c] - blocks[i][1]) * 0.5 * (i not in main) for c, ids in by_col.items() for i in ids}
+    if _V2[0]:                                          # no shared column width: a box starts right after its
+        done_ = []                                      # feeders and after the boxes beside it (same height)
+        for i in sorted(ox, key=lambda i: (ccol[i], i)):
+            yb, yt = top[i] - blocks[i][2] - gap_y, top[i] + ftop(i) + gap_y
+            ox[i] = max((ox[j] + blocks[j][1] + gap_x for j in done_ if ccol[j] < ccol[i]
+                         and (j in cp[i] or (top[j] - blocks[j][2] < yt and yb < top[j] + ftop(j)))), default=0.0)
+            done_.append(i)
     # a side cluster sits against what uses it: it slides right, up to a cluster gap before its nearest
     # consumer, as far as it fits clear of the other clusters, so the eye travels less between them. It keeps
     # its column for the lanes (which also keep clear of it in the columns it now reaches into).
@@ -1451,7 +1459,11 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
     # far targets branch off it). Shortest jumps first, each lane runs straight at its source's height when that is
     # clear of the clusters it crosses and of the lanes already there, else at the clear height nearest its ends
     # (_lane_y): in a gap between clusters, under them, or over them.
-    gapx = [colx[c] - gap_x * 0.5 for c in range(ncol)]
+    if _V2[0]:                                          # a gap is just left of its column's first box
+        gapx = [min(ox[i] for i in by_col[c]) - gap_x * 0.5 for c in range(ncol)]
+        x = max(ox[i] + blocks[i][1] for i in ox) + gap_x
+    else:
+        gapx = [colx[c] - gap_x * 0.5 for c in range(ncol)]
     by_src = {}
     for l in list(tree.links):
         a, b_ = l.from_node.name, l.to_node.name
@@ -1465,7 +1477,13 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
         lo, hi = ccol[cid[a]] + 1, max(ccol[cid[l.to_node.name]] for l in ls)
         jobs.append((hi - lo, lo, a, sid, ls))
     sp = _spans(by_col, top, blocks, ftop)
-    for i in slid:
+    if _V2[0]:                                          # a lane through column c keeps clear of every box there
+        for i in ox:
+            for c in range(ncol):
+                hi_x = gapx[c + 1] if c + 1 < ncol else float('inf')
+                if c != ccol[i] and ox[i] < hi_x and gapx[c] < ox[i] + blocks[i][1]:
+                    sp.setdefault(c, []).append((top[i] - blocks[i][2] - LANE_GAP, top[i] + ftop(i) + LANE_GAP))
+    for i in (() if _V2[0] else slid):
         for c in range(ncol):
             if c != ccol[i] and ox[i] < colx[c] + colw[c] and colx[c] - gap_x < ox[i] + blocks[i][1]:
                 sp.setdefault(c, []).append((top[i] - blocks[i][2] - LANE_GAP, top[i] + ftop(i) + LANE_GAP))
@@ -1508,8 +1526,8 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
     # across the trunks right of it, and a lane runs to its trunk across the trunks left of it
     for here in trunks.values():
         tl = {}
-        for x, lo_y, hi_y, lane, ly, ty, made in here:
-            e = tl.setdefault(lane, [x, lo_y, hi_y, ly, [], []])
+        for tx_, lo_y, hi_y, lane, ly, ty, made in here:
+            e = tl.setdefault(lane, [tx_, lo_y, hi_y, ly, [], []])
             e[1], e[2] = min(e[1], lo_y), max(e[2], hi_y)
             e[4].append(ty)
             e[5] += made
@@ -1562,6 +1580,7 @@ def layout_clusters(tree, clusters=None, frames=True, split_inputs=True, keep_fr
         anchor = _corner(tree, only)
     _dissolve_reroutes(tree, only)
     _SPLIT[0] = split_inputs
+    _V2[0] = steps
     if split_inputs:
         _join_group_inputs(tree, only)
     _drop_unlinked_inputs(tree, only)
@@ -1666,23 +1685,56 @@ def auto_steps(tree, only=None):
                 cs.setdefault(cid[k], set()).add(cid[s_])
     first = {i: min(pos[k] for k in ms) for i, (_, ms) in enumerate(clusters)}
     ids = sorted(range(len(clusters)), key=lambda i: first[i])
-    step, run = {}, {}
-    for i in ids:                                       # runs along the geometry, no branch or merge, to MAX_STEP
-        ps = gp.get(i, set())
+    cpre = {}
+    for i_, ss_ in cs.items():
+        for j_ in ss_:
+            cpre.setdefault(j_, set()).add(i_)
+    desc = {}                                           # clusters downstream of each cluster
+    for i in reversed(ids):
+        desc[i] = set()
+        for j_ in cs.get(i, ()):
+            desc[i] |= {j_} | desc.get(j_, set())
+    step, run, head = {}, {}, {}
+    for i in ids:                                       # runs along the geometry, no branch or merge, to MAX_STEP;
+        ps = gp.get(i, set())                           # a run stops where an input comes back from downstream of it
         if len(ps) == 1:
             p = next(iter(ps))
             if (len(gs.get(p, ())) == 1 and p in step
-                    and run[step[p]] + _size(tree, clusters[i][1]) <= MAX_STEP):
+                    and run[step[p]] + _size(tree, clusters[i][1]) <= MAX_STEP
+                    and not any(q != p and step.get(q) != step[p] and q in desc[head[step[p]]]
+                                for q in cpre.get(i, ()))):
                 step[i] = step[p]
                 run[step[i]] += _size(tree, clusters[i][1])
                 continue
         if i in gp or i in gs:
             step[i] = i
             run[i] = _size(tree, clusters[i][1])
-    for i in reversed(ids):                             # side clusters join the first step they feed
-        if i not in step:
-            tgt = [step[s_] for s_ in cs.get(i, ()) if s_ in step]
-            step[i] = min(tgt, key=lambda c: first[c]) if tgt else i
+            head[i] = i
+    def cyclic(st):                                     # would a step feed itself (through other steps)?
+        adj = {}
+        for i_, ss_ in cs.items():
+            for j_ in ss_:
+                if st.get(i_, i_) != st.get(j_, j_):
+                    adj.setdefault(st.get(i_, i_), set()).add(st.get(j_, j_))
+        state = {}
+
+        def dfs(u):
+            state[u] = 1
+            for v in adj.get(u, ()):
+                if state.get(v) == 1 or (v not in state and dfs(v)):
+                    return True
+            state[u] = 2
+            return False
+        return any(u not in state and dfs(u) for u in list(adj))
+    for i in reversed(ids):                             # side clusters join the first step they feed, if that
+        if i in step:                                   # makes no cycle between steps (else a step of their own)
+            continue
+        step[i] = i
+        for c in sorted({step[s_] for s_ in cs.get(i, ()) if s_ in step}, key=lambda c: first[c]):
+            step[i] = c
+            if not cyclic(step):
+                break
+            step[i] = i
     members = {}
     for i in ids:
         members.setdefault(step[i], []).extend(clusters[i][1])
@@ -1704,6 +1756,10 @@ def auto_steps(tree, only=None):
                 t = next(iter(nb))
                 if t not in members or _size(tree, members[t]) + _size(tree, members[c]) > MAX_STEP:
                     continue
+                trial = {i_: (t if v == c else v) for i_, v in step.items()}
+                if cyclic(trial):
+                    continue
+                step = trial
                 members[t] = members[t] + members.pop(c)
                 for d in (ss, sp):
                     for k in list(d):
