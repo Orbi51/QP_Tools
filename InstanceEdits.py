@@ -590,6 +590,93 @@ def finish_edits(edits):
             "stray_vertices": total_verts - 8 * len(boxes)}
 
 
+MOVED_FRACTION = 0.5   # a twin farther than half its asset's diagonal from where the edit found it is another instance
+
+
+def _asset_of(edits, box):
+    assets = edits.get("qp_assets", [])
+    return assets[box["asset"]].get("ob") if 0 <= box["asset"] < len(assets) else None
+
+
+def _diagonal(box):
+    return (box["orig"].to_3x3() @ box["bsize"]).length
+
+
+def classify_edits(edits, data):
+    """Per box: 'ok', 'orphan' (its id is no longer produced) or 'moved' (the id now belongs to another instance)."""
+    by_id = {iid: k for k, iid in enumerate(data["ids"])}
+    out = []
+    for b in read_boxes(edits.data):
+        k = by_id.get(b["id"])
+        if k is None:
+            out.append("orphan")
+            continue
+        ri = data["ref_index"][k]
+        ref = data["refs"][ri] if 0 <= ri < len(data["refs"]) else None
+        asset = _asset_of(edits, b)
+        moved = (data["mats"][k].translation - b["orig"].translation).length
+        if (asset is not None and ref != asset) or moved > MOVED_FRACTION * _diagonal(b):
+            out.append("moved")
+        else:
+            out.append("ok")
+    return out
+
+
+def edit_status(target, context, data=None):
+    """Count orphans and moved twins; stored on the Edits object for the panel."""
+    mod = find_modifier(target)
+    edits = get_modifier_input(mod, "Edits Object") if mod else None
+    if edits is None:
+        return None
+    data = data or procedural_instances(target, context)
+    kinds = classify_edits(edits, data) if data and data["ids"] is not None else []
+    status = {"edits": len(kinds), "orphans": kinds.count("orphan"), "moved": kinds.count("moved")}
+    edits["qp_status"] = status
+    return status
+
+
+def resync_edits(target, context, reach=1.0):
+    """Re-attach orphan / moved edits to the nearest free procedural instance of the same asset, within
+    reach x the asset's diagonal of where the edit's instance was. Edits keep their place. Returns (re-attached, left)."""
+    import numpy as np
+    mod = find_modifier(target)
+    edits = get_modifier_input(mod, "Edits Object")
+    data = procedural_instances(target, context)
+    boxes = read_boxes(edits.data)
+    kinds = classify_edits(edits, data)
+    todo = [n for n, kind in enumerate(kinds) if kind != "ok"]
+    if not todo:
+        edit_status(target, context, data)
+        return 0, 0
+    claimed = {boxes[n]["id"] for n, kind in enumerate(kinds) if kind == "ok"}
+    origins = np.array([tuple(m.translation) for m in data["mats"]], dtype=np.float64).reshape(-1, 3)
+    refs = [data["refs"][ri] if 0 <= ri < len(data["refs"]) else None for ri in data["ref_index"]]
+    pairs = []   # (distance, box n, instance k) for every candidate within reach
+    for n in todo:
+        b = boxes[n]
+        asset = _asset_of(edits, b)
+        d = np.sqrt(((origins - np.array(tuple(b["orig"].translation))) ** 2).sum(1))
+        limit = reach * _diagonal(b)
+        for k in np.nonzero(d <= limit)[0]:
+            if data["ids"][k] in claimed or (asset is not None and refs[k] != asset):
+                continue
+            pairs.append((float(d[k]), n, int(k)))
+    pairs.sort()
+    done_boxes = set()
+    for _d, n, k in pairs:   # greedy: closest pairs first, one instance per edit
+        iid = data["ids"][k]
+        if n in done_boxes or iid in claimed:
+            continue
+        boxes[n]["id"] = iid
+        boxes[n]["orig"] = data["mats"][k].copy()
+        claimed.add(iid)
+        done_boxes.add(n)
+    if done_boxes:
+        write_boxes(edits, boxes)
+    edit_status(target, context, data)
+    return len(done_boxes), len(todo) - len(done_boxes)
+
+
 def enter_box_edit(context, edits):
     """Make the Edits object active in Edit Mode with Individual Origins (previous pivot kept on the object)."""
     if context.mode != "OBJECT":
@@ -860,7 +947,13 @@ class QP_OT_instance_edits_finish(bpy.types.Operator):
         if target is not None:
             target.select_set(True)
             context.view_layer.objects.active = target
+        if target is not None:
+            st = edit_status(target, context)
+            if st and (st["orphans"] or st["moved"]):
+                r["detached"] = st["orphans"] + st["moved"]
         msg = f"{r['kept']} edit(s) kept"
+        if r.get("detached"):
+            msg += f"; {r['detached']} no longer attached to their instance (Re-sync)"
         if r["untouched"]:
             msg += f", {r['untouched']} untouched removed"
         if r["duplicates"]:
@@ -885,6 +978,47 @@ class QP_OT_instance_edits_toggle(bpy.types.Operator):
     def execute(self, context):
         mod = find_modifier(resolve_target(context.active_object))
         set_modifier_input(mod, "Use Edits", not get_modifier_input(mod, "Use Edits"))
+        return {"FINISHED"}
+
+
+class QP_OT_instance_edits_check(bpy.types.Operator):
+    """Count edits whose instance is gone (orphans) or is now another instance (moved)"""
+    bl_idname = "qp.instance_edits_check"
+    bl_label = "Check"
+
+    @classmethod
+    def poll(cls, context):
+        t = resolve_target(context.active_object) if module_enabled else None
+        mod = find_modifier(t) if t else None
+        return context.mode == "OBJECT" and mod is not None and get_modifier_input(mod, "Edits Object") is not None
+
+    def execute(self, context):
+        st = edit_status(resolve_target(context.active_object), context)
+        self.report({"INFO"}, f"{st['edits']} edit(s): {st['orphans']} orphan(s), {st['moved']} moved")
+        return {"FINISHED"}
+
+
+class QP_OT_instance_edits_resync(bpy.types.Operator):
+    """Re-attach orphan / moved edits to the nearest free instance of the same asset (the edits do not move)"""
+    bl_idname = "qp.instance_edits_resync"
+    bl_label = "Re-sync"
+    bl_options = {"REGISTER", "UNDO"}
+
+    reach: bpy.props.FloatProperty(
+        name="Reach", default=1.0, min=0.0, soft_max=10.0,
+        description="Search radius, in multiples of the asset's size, around where the edit's instance was")
+
+    @classmethod
+    def poll(cls, context):
+        return QP_OT_instance_edits_check.poll(context)
+
+    def execute(self, context):
+        target = resolve_target(context.active_object)
+        done, left = resync_edits(target, context, self.reach)
+        if left:
+            self.report({"WARNING"}, f"{done} edit(s) re-attached, {left} found no free instance within reach")
+        else:
+            self.report({"INFO"}, f"{done} edit(s) re-attached")
         return {"FINISHED"}
 
 
@@ -946,6 +1080,18 @@ class QP_PT_instance_edits(bpy.types.Panel):
         col.operator(QP_OT_instance_edits_toggle.bl_idname, text="Use Edits", depress=bool(use),
                      icon="HIDE_OFF" if use else "HIDE_ON")
         col.operator(QP_OT_instance_edits_clear.bl_idname, icon="TRASH")
+        st = edits.get("qp_status") if edits else None
+        box = layout.box()
+        row = box.row(align=True)
+        if st:
+            bad = st["orphans"] + st["moved"]
+            row.label(text=f"{bad} detached" if bad else "All attached", icon="ERROR" if bad else "CHECKMARK")
+        else:
+            row.label(text="Not checked")
+        row.operator(QP_OT_instance_edits_check.bl_idname, text="", icon="FILE_REFRESH")
+        if st and (st["orphans"] or st["moved"]):
+            box.label(text=f"{st['orphans']} orphan(s), {st['moved']} moved")
+            box.operator(QP_OT_instance_edits_resync.bl_idname, icon="LINKED")
         if target.modifiers[-1] != mod:
             layout.label(text="Instance Edits must be the last modifier", icon="ERROR")
 
@@ -977,6 +1123,8 @@ classes = (
     QP_OT_instance_edits_edit,
     QP_OT_instance_edits_finish,
     QP_OT_instance_edits_toggle,
+    QP_OT_instance_edits_check,
+    QP_OT_instance_edits_resync,
     QP_OT_instance_edits_clear,
     QP_PT_instance_edits,
 )
