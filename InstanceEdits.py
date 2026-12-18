@@ -284,6 +284,26 @@ def find_modifier(target):
     return None
 
 
+def _in_scene(collection, scene):
+    return collection == scene.collection or collection in scene.collection.children_recursive
+
+
+def ensure_linked(edits, target, context):
+    """Put the Edits object back in the scene when it was deleted (the modifier keeps it alive in no collection,
+    where nothing can select it). Linked next to the target, or in the scene collection. Returns True if re-linked."""
+    view_layer, scene = context.view_layer, context.scene
+    if edits.name in view_layer.objects:
+        return False
+    for col in target.users_collection:
+        if _in_scene(col, scene) and col not in edits.users_collection:
+            col.objects.link(edits)
+            if edits.name in view_layer.objects:
+                return True
+    if scene.collection not in edits.users_collection:
+        scene.collection.objects.link(edits)
+    return True
+
+
 def setup(target):
     """Add (or find) the modifier, the Edits object and the palette for a scatter object. Returns the modifier."""
     mod = find_modifier(target)
@@ -315,6 +335,8 @@ def setup(target):
         palette = bpy.data.collections.new(f"{target.name} Edits Assets")   # not linked to the scene: hidden
         set_modifier_input(mod, "Palette", palette)
     edits["qp_palette"] = palette
+    if target.name in bpy.context.view_layer.objects:
+        ensure_linked(edits, target, bpy.context)
     return mod
 
 
@@ -681,6 +703,10 @@ def enter_box_edit(context, edits):
     """Make the Edits object active in Edit Mode with Individual Origins (previous pivot kept on the object)."""
     if context.mode != "OBJECT":
         bpy.ops.object.mode_set(mode="OBJECT")
+    target = target_of(edits)
+    if target is not None:
+        ensure_linked(edits, target, context)
+    edits.hide_viewport = False
     edits.hide_set(False)
     for ob in context.selected_objects:
         ob.select_set(False)
@@ -1092,6 +1118,9 @@ class QP_PT_instance_edits(bpy.types.Panel):
         if st and (st["orphans"] or st["moved"]):
             box.label(text=f"{st['orphans']} orphan(s), {st['moved']} moved")
             box.operator(QP_OT_instance_edits_resync.bl_idname, icon="LINKED")
+        if edits and edits.name not in context.view_layer.objects:
+            layout.label(text="Edits object not in the scene (deleted?)", icon="ERROR")
+            layout.label(text="Edit Boxes puts it back")
         if target.modifiers[-1] != mod:
             layout.label(text="Instance Edits must be the last modifier", icon="ERROR")
 
