@@ -21,7 +21,8 @@ MATCH_DIST = 0.25
 MIN_THICKNESS = 0.05      # thin box axes are padded to this fraction of the largest axis
 
 # box corner k sits at bmin + size * (k & 1, k >> 1 & 1, k >> 2 & 1)
-BOX_FACES = ((0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5))
+# boxes are EDGES only: a mesh without faces never renders (Cycles' Rendered viewport ignores hide_render)
+BOX_EDGES = ((0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7))
 
 module_enabled = True
 _is_registered = False
@@ -689,13 +690,13 @@ def read_boxes(mesh):
 def write_boxes(edits, boxes):
     """Rewrite the Edits mesh from box dicts (id, asset, bmin, bsize, orig, corners), then refresh the slots."""
     mesh = edits.data
-    verts, faces = [], []
+    verts, edges = [], []
     for b in boxes:
         base = len(verts)
         verts += [tuple(c) for c in b["corners"]]
-        faces += [tuple(base + k for k in f) for f in BOX_FACES]
+        edges += [(base + i, base + j) for i, j in BOX_EDGES]
     mesh.clear_geometry()
-    mesh.from_pydata(verts, [], faces)
+    mesh.from_pydata(verts, edges, [])
     for name, kind in (("qp_corner", "INT"), ("qp_id_hi", "INT"), ("qp_id_lo", "INT"), ("qp_asset", "INT"), ("qp_slot", "INT"),
                        ("qp_bmin", "FLOAT_VECTOR"), ("qp_bsize", "FLOAT_VECTOR"), ("qp_orig", "FLOAT4X4")):
         if name not in mesh.attributes:
@@ -1037,7 +1038,6 @@ class _PickData:
 
 # ---------------------------------------------------------------- operators
 
-BOX_EDGES = ((0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7))
 
 
 class QP_OT_instance_edits_pick(bpy.types.Operator):
@@ -1394,7 +1394,21 @@ class QP_PT_instance_edits(bpy.types.Panel):
 
 # ---------------------------------------------------------------- keep slots right after renames
 
+def strip_faces(edits):
+    """Boxes made before 2.6.1 had faces, which Cycles' Rendered viewport draws: keep only vertices and edges."""
+    import bmesh
+    bm = bmesh.new()
+    bm.from_mesh(edits.data)
+    bmesh.ops.delete(bm, geom=list(bm.faces), context="FACES_ONLY")
+    bm.to_mesh(edits.data)
+    bm.free()
+    edits.data.update()
+
+
 def _refresh_all_slots():
+    for ob in bpy.data.objects:
+        if is_edits_object(ob) and ob.mode != "EDIT" and ob.library is None and len(ob.data.polygons):
+            strip_faces(ob)
     for ob in bpy.data.objects:
         if is_edits_object(ob) and ob.mode != "EDIT" and ob.library is None:
             if ob.get("qp_slot_sig") != slot_signature(ob):
