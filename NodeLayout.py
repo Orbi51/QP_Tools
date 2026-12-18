@@ -44,6 +44,7 @@ CL_ALIGN_TOL = 8 * SOCK_DY
 COST_V = 2.0                     # layout cost: a vertical run of a link counts this much more than a horizontal one
 COST_H = 15.0                    # layout cost of one unit of height: 15 keeps trees as compact as before (measured)
 IMPROVE_PASSES = 4               # rounds of cluster moves tried by _improve
+BEND_DX = 160.0                  # a lane bends into its target this far before it, where nothing is in the way
 _SCALE = [1.0]                   # node.dimensions / view units (the UI scale), set per tree by _measure_scale
 _SPLIT = [True]                  # split Group Inputs (layout_clusters' split_inputs), read by _layout_block
 
@@ -717,6 +718,40 @@ def _lane_y(ys, yts, spans, used=()):
     return min((y for y in cand if free(y)), key=lambda y: (abs(y - ys) + sum(abs(y - t) for t in yts), abs(y - ys)))
 
 
+def _bend(tree, tn, ty, ly, gx, src, boxes, loc, only, trunk):
+    """Where a lane at height ly, arriving at the gap gx, turns into its target node tn (socket height ty): it runs
+    on to the rightmost x before tn from which the bend up or down to the socket is clear of nodes (boxes: (x0, x1,
+    top, bottom) of the nodes in tn's column), so the wire stays level as long as it can and climbs only at the end.
+    If nothing is clear past the gap and the lane has several targets in that column (trunk), it turns down or up
+    the gap to the socket's height, a trunk they share, when that row is clear to the socket; else it bends from
+    the gap as is.
+    Adds the reroutes; returns the output the target links from."""
+    tx = loc[tn.name][0]
+    lo_y, hi_y = min(ly, ty) - 10, max(ly, ty) + 10
+
+    def hits(x0, x1, y0, y1):
+        return [b for b in boxes if b[0] < x1 and x0 < b[1] and b[3] < y1 and y0 < b[2]]
+    bx = tx - BEND_DX
+    while bx > gx:
+        blk = hits(bx, tx - 1, lo_y, hi_y) + hits(gx, bx, ly - 10, ly + 10)
+        if not blk:
+            break
+        bx = min(min(b[0] for b in blk), bx) - BEND_DX      # always left of the blocking node
+    pts = []
+    if bx > gx:
+        pts = [(bx, ly)]
+    elif trunk and abs(ty - ly) > LANE_GAP and not hits(gx, tx - 1, ty - 10, ty + 10):
+        pts = [(gx, ty)]
+    for p in pts:
+        r = tree.nodes.new("NodeReroute")
+        if only is not None:
+            only.add(r.name)
+        loc[r.name] = p
+        tree.links.new(src, r.inputs[0])
+        src = r.outputs[0]
+    return src
+
+
 def _spans(by_col, top, blocks, ftop):
     """{column: [(bottom, top)]} of the clusters a lane must keep clear of, LANE_GAP around their frames.
     ftop(i): frame top above cluster i's top."""
@@ -1362,6 +1397,11 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
         if n.bl_idname == 'NodeReroute':
             return loc[n.name][1]
         return loc[n.name][1] - (_out_y(n, ident) if out else _in_y(n, ident))
+    boxes = {}                                             # column -> boxes of its nodes, for the bends
+    for k, (lx, ly_) in loc.items():
+        n = tree.nodes[k]
+        if n.bl_idname != 'NodeReroute' and k in cid:
+            boxes.setdefault(ccol[cid[k]], []).append((lx, lx + _w(n), ly_, ly_ - _h(n)))
     used = {}                                              # gap -> heights of the lanes through it
     ys = set()
     for _, lo, a, sid, ls in sorted(jobs, key=lambda j: (j[0], j[1], j[2], j[3])):
@@ -1382,8 +1422,13 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
             loc[r.name] = (gapx[c], ly)
             tree.links.new(prev, r.inputs[0])
             prev = chain[c] = r.outputs[0]
+        ncb = {}
         for l in ls:
-            _relink(tree, l, chain[ccol[cid[l.to_node.name]]])
+            ncb[ccol[cid[l.to_node.name]]] = ncb.get(ccol[cid[l.to_node.name]], 0) + 1
+        for l in ls:
+            cb = ccol[cid[l.to_node.name]]
+            _relink(tree, l, _bend(tree, l.to_node, sock_y(l.to_node, l.to_socket.identifier, False), ly, gapx[cb],
+                                   chain[cb], boxes.get(cb, ()), loc, only, ncb[cb] > 1))
     return loc, max(x - gap_x, 0.0), H, specs, len(main), len(ys)
 
 
