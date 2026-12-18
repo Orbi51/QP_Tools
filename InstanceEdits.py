@@ -958,10 +958,13 @@ def enter_box_edit(context, edits):
     context.view_layer.objects.active = edits
     edits.select_set(True)
     bpy.ops.object.mode_set(mode="EDIT")
+    sync_box_visibility(edits)
 
 
 def leave_box_edit(context, edits):
     restore_orientation(context, edits)
+    if context.mode == "EDIT_MESH" and context.active_object == edits:
+        unhide_boxes(edits)
     if context.mode != "OBJECT":
         bpy.ops.object.mode_set(mode="OBJECT")
 
@@ -1047,7 +1050,8 @@ class _PickData:
 # included). Pure viewport drawing: nothing renders, nothing is added to the scene. Kept light by a TOTAL triangle
 # budget shared by all drawn instances; assets above their share are simplified (vertex clustering).
 
-OVERLAY_COLOR = (1.0, 0.55, 0.1)
+OVERLAY_COLOR = (0.45, 0.75, 1.0)       # light blue
+OVERLAY_SELECTED = (0.75, 1.0, 1.0)     # selected (Edit Mode): bright cyan
 OVERLAY_LIGHT = (0.3, 0.4, 0.866)
 OVERLAY_MIN_TRIS = 64   # a shape simplified below this no longer reads as itself: draw its bounds instead
 _ov = {"handle": None, "targets": {}, "meshes": {}, "simple": {}}
@@ -1207,7 +1211,7 @@ def _visible_targets(context):
     return seen
 
 
-def _overlay_batches(target, e, mode, budget):
+def _overlay_batches(target, e, mode, budget, selected=frozenset()):
     import numpy as np
     import gpu
     from gpu_extras.batch import batch_for_shader
@@ -1217,8 +1221,13 @@ def _overlay_batches(target, e, mode, budget):
     cap = 1 << (cap.bit_length() - 1)   # few distinct simplifications per asset
     L = np.array(OVERLAY_LIGHT, np.float32)
     tri_pos, tri_col, lines = [], [], []
+    stri_pos, stri_col = [], []
+    is_sel = np.isin(e["ids"], np.array(sorted(selected), np.int64)) if selected else np.zeros(n, bool)
+    sel_lines = []
     for k, key in e["keys"].items():
-        mats = W @ e["mats"][e["ref"] == k]
+        mask = e["ref"] == k
+        mats = W @ e["mats"][mask]
+        sel = is_sel[mask]
         shape = _ov["meshes"].get(key) if key else None
         if mode == "SHAPES" and shape is not None and (len(shape["tris"]) <= cap or cap >= OVERLAY_MIN_TRIS):
             sk = (key, cap)
@@ -1231,9 +1240,13 @@ def _overlay_batches(target, e, mode, budget):
             t = w.reshape(len(mats), -1, 3, 3)
             nrm = np.cross(t[:, :, 1] - t[:, :, 0], t[:, :, 2] - t[:, :, 0])
             nrm /= np.maximum(np.linalg.norm(nrm, axis=-1, keepdims=True), 1e-12)
-            shade = np.repeat((0.45 + 0.55 * np.abs(nrm @ L)).reshape(-1), 3)
-            tri_pos.append(w.reshape(-1, 3))
-            tri_col.append(np.c_[np.outer(shade, OVERLAY_COLOR), np.full(len(shade), 0.45)])
+            shade = (0.45 + 0.55 * np.abs(nrm @ L)).repeat(3, axis=1)   # (instances, vertices)
+            for keep, color, alpha, pos_l, col_l in ((~sel, OVERLAY_COLOR, 0.45, tri_pos, tri_col),
+                                                     (sel, OVERLAY_SELECTED, 0.85, stri_pos, stri_col)):
+                if keep.any():
+                    s = shade[keep].reshape(-1)
+                    pos_l.append(w[keep].reshape(-1, 3))
+                    col_l.append(np.c_[np.outer(s, color), np.full(len(s), alpha)])
         else:
             if shape is not None:
                 lo, hi = shape["co"].min(0), shape["co"].max(0)
@@ -1242,15 +1255,19 @@ def _overlay_batches(target, e, mode, budget):
             corners = np.array([[(lo, hi)[k_ >> b & 1][b] for b in range(3)] for k_ in range(8)], np.float32)
             w = np.einsum("nij,vj->nvi", mats[:, :3, :3], corners) + mats[:, None, :3, 3]
             ed = np.array(BOX_EDGES).reshape(-1)
-            lines.append(w[:, ed].reshape(-1, 3))
+            lines.append(w[~sel][:, ed].reshape(-1, 3))
+            sel_lines.append(w[sel][:, ed].reshape(-1, 3))
     out = {}
-    if tri_pos:
-        sh = gpu.shader.from_builtin("SMOOTH_COLOR")
-        out["tris"] = (sh, batch_for_shader(sh, "TRIS", {"pos": np.concatenate(tri_pos).astype(np.float32),
-                                                          "color": np.concatenate(tri_col).astype(np.float32)}))
-    if lines:
-        sh = gpu.shader.from_builtin("UNIFORM_COLOR")
-        out["lines"] = (sh, batch_for_shader(sh, "LINES", {"pos": np.concatenate(lines).astype(np.float32)}))
+    for name, pos_l, col_l in (("tris", tri_pos, tri_col), ("sel_tris", stri_pos, stri_col)):
+        if pos_l:
+            sh = gpu.shader.from_builtin("SMOOTH_COLOR")
+            out[name] = (sh, batch_for_shader(sh, "TRIS", {"pos": np.concatenate(pos_l).astype(np.float32),
+                                                            "color": np.concatenate(col_l).astype(np.float32)}))
+    for name, ls in (("lines", lines), ("sel_lines", sel_lines)):
+        pos = np.concatenate(ls).astype(np.float32) if ls else np.zeros((0, 3), np.float32)
+        if len(pos):
+            sh = gpu.shader.from_builtin("UNIFORM_COLOR")
+            out[name] = (sh, batch_for_shader(sh, "LINES", {"pos": pos}))
     return out
 
 
@@ -1266,9 +1283,10 @@ def _draw_overlay():
         e = _ov["targets"].get(target.name_full)
         if not e or not len(e["mats"]):
             continue
-        bkey = (id(e), mode, scene.qp_ie_overlay_budget, tuple(map(tuple, target.matrix_world)))
+        selected = _selected_ids(context, target)
+        bkey = (id(e), mode, scene.qp_ie_overlay_budget, tuple(map(tuple, target.matrix_world)), selected)
         if e.get("bkey") != bkey:
-            e["batches"] = _overlay_batches(target, e, mode, scene.qp_ie_overlay_budget)
+            e["batches"] = _overlay_batches(target, e, mode, scene.qp_ie_overlay_budget, selected)
             e["bkey"] = bkey
         gpu.state.blend_set("ALPHA")
         gpu.state.depth_test_set("LESS_EQUAL")
@@ -1276,15 +1294,62 @@ def _draw_overlay():
         if "tris" in e["batches"]:
             sh, b = e["batches"]["tris"]
             b.draw(sh)
-        if "lines" in e["batches"]:
-            sh, b = e["batches"]["lines"]
-            gpu.state.line_width_set(2.0)
-            sh.uniform_float("color", (*OVERLAY_COLOR, 0.9))
+        if "sel_tris" in e["batches"]:   # selected: drawn normally, then faintly through everything in front
+            sh, b = e["batches"]["sel_tris"]
             b.draw(sh)
-            gpu.state.line_width_set(1.0)
+            gpu.state.depth_test_set("GREATER")
+            gpu.state.blend_set("ADDITIVE")
+            b.draw(sh)
+            gpu.state.blend_set("ALPHA")
+            gpu.state.depth_test_set("LESS_EQUAL")
+        for name, color in (("lines", OVERLAY_COLOR), ("sel_lines", OVERLAY_SELECTED)):
+            if name in e["batches"]:
+                sh, b = e["batches"][name]
+                gpu.state.line_width_set(2.0)
+                sh.uniform_float("color", (*color, 0.9))
+                b.draw(sh)
+                gpu.state.line_width_set(1.0)
         gpu.state.depth_mask_set(True)
         gpu.state.depth_test_set("NONE")
         gpu.state.blend_set("NONE")
+
+
+def _selected_ids(context, target):
+    """Ids of the boxes selected in Edit Mode (empty outside box editing)."""
+    ob = context.active_object
+    if context.mode != "EDIT_MESH" or not is_edits_object(ob) or target_of(ob) != target:
+        return frozenset()
+    _bm, boxes = _edit_boxes(ob)
+    return frozenset(i for i, vs in boxes.items() if any(v.select for v in vs))
+
+
+def sync_box_visibility(edits, bm=None, boxes=None):
+    """Edit Mode shows only the selected boxes (the overlay shows the rest), unless Show All Boxes is on."""
+    import bmesh
+    if bm is None:
+        bm, boxes = _edit_boxes(edits)
+    show_all = bpy.context.scene.qp_ie_show_all_boxes
+    for vs in boxes.values():
+        hide = not show_all and not any(v.select for v in vs)
+        for v in vs:
+            if v.hide != hide:
+                v.hide_set(hide)
+    bmesh.update_edit_mesh(edits.data, loop_triangles=False, destructive=False)
+
+
+def unhide_boxes(edits):
+    import bmesh
+    bm = bmesh.from_edit_mesh(edits.data)
+    for v in bm.verts:
+        if v.hide:
+            v.hide_set(False)
+    bmesh.update_edit_mesh(edits.data, loop_triangles=False, destructive=False)
+
+
+def _show_all_update(self, context):
+    ob = context.active_object
+    if context.mode == "EDIT_MESH" and is_edits_object(ob):
+        sync_box_visibility(ob)
 
 
 def _overlay_mode_update(self, context):
@@ -1556,6 +1621,9 @@ class QP_OT_instance_edits_select(bpy.types.Operator):
             if j is not None:
                 hit = {j}
                 self.clicked = j
+        for v in bm.verts:   # a hidden vertex cannot be selected: show all, select, then hide the unselected again
+            if v.hide:
+                v.hide_set(False)
         if event.ctrl:
             for i in hit:
                 for v in boxes[i]:
@@ -1573,7 +1641,7 @@ class QP_OT_instance_edits_select(bpy.types.Operator):
                 for v in boxes[i]:
                     v.select = True
         bm.select_flush_mode()
-        bmesh.update_edit_mesh(edits.data, loop_triangles=False, destructive=False)
+        sync_box_visibility(edits, bm, boxes)
         j = getattr(self, "clicked", None)
         if j is not None and context.scene.qp_ie_instance_orientation and all(v.select for v in boxes[j]):
             rot = box_axes(boxes[j], E, bm.verts.layers.int.get("qp_corner"))
@@ -1780,6 +1848,7 @@ class QP_PT_instance_edits(bpy.types.Panel):
             col.label(text="X: back to procedural")
             col.operator(QP_OT_instance_edits_finish.bl_idname, icon="CHECKMARK")
             layout.prop(context.scene, "qp_ie_instance_orientation")
+            layout.prop(context.scene, "qp_ie_show_all_boxes")
             self.draw_overlay(layout, context)
             if mod is not None:
                 self.draw_surface(layout, mod)
@@ -1923,6 +1992,9 @@ def register():
     bpy.types.Scene.qp_ie_overlay_budget = bpy.props.IntProperty(
         name="Max Triangles", default=200000, min=1000, max=10000000, update=_overlay_mode_update,
         description="Triangles the overlay may draw in all; heavy assets are simplified to fit")
+    bpy.types.Scene.qp_ie_show_all_boxes = bpy.props.BoolProperty(
+        name="Show All Boxes", default=False, update=_show_all_update,
+        description="In Edit Mode, show every edit box, not only the selected ones")
     bpy.types.Scene.qp_ie_instance_orientation = bpy.props.BoolProperty(
         name="Instance Orientation", default=True,
         description="Clicking a box sets the transform orientation to that instance's local axes (gizmo, G Z Z, R X X)")
@@ -1960,7 +2032,7 @@ def unregister():
         _ov["handle"] = None
     for k in ("targets", "meshes", "simple"):
         _ov[k].clear()
-    for p in ("qp_ie_overlay", "qp_ie_overlay_budget", "qp_ie_instance_orientation"):
+    for p in ("qp_ie_overlay", "qp_ie_overlay_budget", "qp_ie_instance_orientation", "qp_ie_show_all_boxes"):
         if hasattr(bpy.types.Scene, p):
             delattr(bpy.types.Scene, p)
     for c in reversed(classes):
