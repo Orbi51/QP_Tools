@@ -442,13 +442,16 @@ def detect_surface(target, mod):
     for m in target.modifiers:
         if m == mod or m.type != "NODES" or m.node_group is None:
             continue
-        # DrawScatter's names carry stray spaces / casing ("Snap on Surfaces ", "Surfaces object"): match loosely
+        # names differ and carry stray spaces / casing: DrawScatter "Snap on Surfaces " / "Surfaces" / "Surfaces object",
+        # DrawArray "Snap to Surface" / "Surfaces Collection" / "Surface Object": match loosely
         names = {it.name.strip().lower(): it.name for it in m.node_group.interface.items_tree
                  if getattr(it, "in_out", None) == "INPUT"}
-        snap = names.get("snap on surfaces")
-        if snap and "surfaces" in names and get_modifier_input(m, snap):
-            coll = get_modifier_input(m, names["surfaces"])
-            obj_name = names.get("surfaces object") or names.get("object")
+        first = lambda *keys: next((names[k] for k in keys if k in names), None)
+        snap = first("snap on surfaces", "snap to surface")
+        coll_name = first("surfaces", "surfaces collection")
+        if snap and coll_name and get_modifier_input(m, snap):
+            coll = get_modifier_input(m, coll_name)
+            obj_name = first("surfaces object", "surface object")
             obj = get_modifier_input(m, obj_name) if obj_name else None
             if coll is not None:
                 set_modifier_input(mod, "Surface Collection", coll)
