@@ -9,6 +9,7 @@ it again gives the same result. Each cluster gets its own Group Input showing on
 Works on geometry, shader and other node trees.
 """
 import bisect
+import itertools
 import sys
 import time
 
@@ -768,8 +769,8 @@ def _bend(tree, tn, ty, ly, gx, src, boxes, loc, only, trunks=None, lane=None, l
             if all(abs(c - t[0]) >= TRUNK_GAP or t[2] < lo_y or hi_y < t[1] for t in here):
                 x = c
         if x is not None:
-            here.append((x, lo_y, hi_y, lane))
-            pts = ([(x, ly)] if x != gx else []) + [(x, ty)]
+            pts = [(x, ly), (x, ty)]
+    made = []
     for p in pts:
         r = tree.nodes.new("NodeReroute")
         if only is not None:
@@ -777,6 +778,9 @@ def _bend(tree, tn, ty, ly, gx, src, boxes, loc, only, trunks=None, lane=None, l
         loc[r.name] = p
         tree.links.new(src, r.inputs[0])
         src = r.outputs[0]
+        made.append(r.name)
+    if trunks is not None and len(pts) == 2 and pts[0][0] == pts[1][0] and pts[0][1] == ly:
+        trunks[gx].append((pts[0][0], min(ly, ty), max(ly, ty), lane, ly, ty, made))
     return src
 
 
@@ -1391,13 +1395,53 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
     by_col = {ccol[ids[0]]: ids for ids in by_col.values() if ids}
     ncol, x = len(colx), (colx[-1] + colw[-1] + gap_x if colx else 0.0)
     top = _align_blocks(xl, blocks, ccol, by_col, gap_y, main)
+    def ftop(i):
+        return FRAME_TOP + SUB_FRAME_TOP * _depth(blocks[i][3]) if frames and len(clusters[i][1]) > 1 else 0.0
+    ox = {i: colx[c] + (colw[c] - blocks[i][1]) * 0.5 * (i not in main) for c, ids in by_col.items() for i in ids}
+    # a side cluster sits against what uses it: it slides right, up to a cluster gap before its nearest
+    # consumer, as far as it fits clear of the other clusters, so the eye travels less between them. It keeps
+    # its column for the lanes (which also keep clear of it in the columns it now reaches into).
+    def blockers(i, x, y):
+        x1, yb, yt = x + blocks[i][1], y - blocks[i][2], y + ftop(i)
+        return [j for j in ox if j != i and x < ox[j] + blocks[j][1] + gap_x and ox[j] - gap_x < x1
+                and yb < top[j] + ftop(j) + gap_y and top[j] - blocks[j][2] - gap_y < yt]
+    floor = min((top[i] - blocks[i][2] for i in ox), default=0.0) - gap_y      # the band the lanes under it use
+    low = floor + gap_y
+
+    def cost_at(i, x, y):                               # _layout_cost of the links of cluster i, placed at x, y
+        c = COST_H * max(0.0, low - (y - blocks[i][2]))
+        for a_, b2, sa, sb, _, _, axl, bxl in xl:
+            if i in (a_, b2):
+                ax, ay = (x, y) if a_ == i else (ox[a_], top[a_])
+                bx, by = (x, y) if b2 == i else (ox[b2], top[b2])
+                c += abs(bx + bxl - ax - axl) + COST_V * abs(by + sb - ay - sa)
+        return c
+    slid = []
+    for i in sorted(ox, key=lambda i: (-ccol[i], i)):
+        if i in main or not cs[i]:
+            continue
+        x = min(ox[s] for s in cs[i]) - gap_x - blocks[i][1]
+        y = top[i]
+        while x > ox[i] + 1:
+            y = top[i]                                  # drop under what is in the way, within the floor
+            for _ in range(len(ox)):
+                b = blockers(i, x, y)
+                if not b:
+                    break
+                y = min(top[j] - blocks[j][2] - gap_y - ftop(i) for j in b)
+            if not blockers(i, x, y) and y - blocks[i][2] >= floor:
+                break
+            x -= BEND_STEP
+        if x > ox[i] + 1 and cost_at(i, x, y) < cost_at(i, ox[i], top[i]):
+            ox[i], top[i] = x, y
+            slid.append(i)
     loc, specs, H = {}, [], 0.0
     for c, ids in by_col.items():
         for i in ids:
             bl, w, h, nested = blocks[i]
-            ox, oy = colx[c] + (colw[c] - w) * 0.5 * (i not in main), top[i]
+            oy = top[i]
             for k, (lx, ly) in bl.items():
-                loc[k] = (ox + lx, oy + ly)
+                loc[k] = (ox[i] + lx, oy + ly)
             if len(clusters[i][1]) > 1:
                 specs.append((clusters[i][0], list(bl), nested))
             H = max(H, h - oy)
@@ -1418,8 +1462,11 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
     for (a, sid), ls in by_src.items():
         lo, hi = ccol[cid[a]] + 1, max(ccol[cid[l.to_node.name]] for l in ls)
         jobs.append((hi - lo, lo, a, sid, ls))
-    sp = _spans(by_col, top, blocks, lambda i: (FRAME_TOP + SUB_FRAME_TOP * _depth(blocks[i][3])
-                                                if frames and len(clusters[i][1]) > 1 else 0.0))
+    sp = _spans(by_col, top, blocks, ftop)
+    for i in slid:
+        for c in range(ncol):
+            if c != ccol[i] and ox[i] < colx[c] + colw[c] and colx[c] - gap_x < ox[i] + blocks[i][1]:
+                sp.setdefault(c, []).append((top[i] - blocks[i][2] - LANE_GAP, top[i] + ftop(i) + LANE_GAP))
 
     def sock_y(n, ident, out):
         if n.bl_idname == 'NodeReroute':
@@ -1455,6 +1502,31 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
             cb = ccol[cid[l.to_node.name]]
             _relink(tree, l, _bend(tree, l.to_node, sock_y(l.to_node, l.to_socket.identifier, False), ly, gapx[cb],
                                    chain[cb], boxes, loc, only, trunks if ncb[cb] > 1 else None, (a, sid)))
+    # trunks that share a gap, left to right in the order with the fewest crossings: a trunk's branches run right,
+    # across the trunks right of it, and a lane runs to its trunk across the trunks left of it
+    for here in trunks.values():
+        tl = {}
+        for x, lo_y, hi_y, lane, ly, ty, made in here:
+            e = tl.setdefault(lane, [x, lo_y, hi_y, ly, [], []])
+            e[1], e[2] = min(e[1], lo_y), max(e[2], hi_y)
+            e[4].append(ty)
+            e[5] += made
+        slots = sorted({e[0] for e in tl.values()})
+        if len(tl) < 2 or len(tl) > 5 or len(slots) < len(tl):
+            continue
+
+        def crossings(order):
+            n = 0
+            for p_, a_ in enumerate(order):
+                for b2 in order[p_ + 1:]:
+                    A, B = tl[a_], tl[b2]
+                    n += sum(1 for y in A[4] if B[1] < y < B[2]) + (A[1] < B[3] < A[2])
+            return n
+        now = sorted(tl, key=lambda k: tl[k][0])
+        best = min(itertools.permutations(now), key=lambda o: (crossings(o), o != tuple(now)))
+        for k, sx in zip(best, slots):
+            for r in tl[k][5]:
+                loc[r] = (sx, loc[r][1])
     # a long direct link between clusters that climbs or drops a lot runs level from its socket and bends late too
     for l in list(tree.links):
         na, nb = l.from_node, l.to_node
