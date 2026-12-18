@@ -44,6 +44,8 @@ CL_ALIGN_TOL = 8 * SOCK_DY
 COST_V = 2.0                     # layout cost: a vertical run of a link counts this much more than a horizontal one
 COST_H = 15.0                    # layout cost of one unit of height: 15 keeps trees as compact as before (measured)
 IMPROVE_PASSES = 4               # rounds of cluster moves tried by _improve
+LANE_SKIP = 2                    # a link between clusters runs on a lane (reroutes) only past this many columns:
+                                 # one skipped column is drawn directly, reroutes there make it dip and hard to follow
 BEND_DX = 160.0                  # a lane bends into its target this far before it, where nothing is in the way
 _SCALE = [1.0]                   # node.dimensions / view units (the UI scale), set per tree by _measure_scale
 _SPLIT = [True]                  # split Group Inputs (layout_clusters' split_inputs), read by _layout_block
@@ -688,7 +690,7 @@ def _align_blocks(xl, blocks, ccol, by_col, gap, main):
     by_col: {column: [clusters, top to bottom]}."""
     ins, outs = {i: [] for i in ccol}, {i: [] for i in ccol}
     for i, j, sa, sb, flow, direct, _, _ in xl:
-        if ccol[j] <= ccol[i] or (ccol[j] - ccol[i] > 1 and not direct):
+        if ccol[j] <= ccol[i] or (ccol[j] - ccol[i] > LANE_SKIP and not direct):
             continue
         ins[j].append((i, sb - sa, flow))
         outs[i].append((j, sb - sa, flow))
@@ -786,7 +788,7 @@ def _layout_cost(xl, blocks, cc, colx, colw, top, main, ftop):
         ax = colx[ci] + (colw[ci] - blocks[i][1]) * 0.5 * (i not in main) + axl
         bx = colx[cj] + (colw[cj] - blocks[j][1]) * 0.5 * (j not in main) + bxl
         ay, by = top[i] + sa, top[j] + sb
-        if cj - ci > 1 and not direct:
+        if cj - ci > LANE_SKIP and not direct:
             ly = _lane_y(ay, (by,), [s for c in range(ci + 1, cj) for s in sp[c]])
             total += abs(bx - ax) + COST_V * (abs(ly - ay) + abs(ly - by))
         else:
@@ -1384,7 +1386,7 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
         if (a not in cid or b_ not in cid or tree.nodes[a].bl_idname == 'NodeGroupInput'
                 or l.from_socket.bl_idname in NO_REROUTE):
             continue
-        if ccol[cid[b_]] - ccol[cid[a]] > 1:
+        if ccol[cid[b_]] - ccol[cid[a]] > LANE_SKIP:
             by_src.setdefault((a, l.from_socket.identifier), []).append(l)
     jobs = []
     for (a, sid), ls in by_src.items():
