@@ -36,6 +36,10 @@ SOCK_BOT = 16.0                  # last input socket above the node bottom (meas
 GRID = 20.0                      # node snapping grid (absolute locations, measured in 5.2)
 MIN_CLEAR = 8.0                  # smallest gap left between two nodes after snapping
 ALIGN_TOL = 4 * SOCK_DY          # a field link may bend this much so its nodes share a top (no staircase)
+# a flow link between clusters may bend this much so the clusters share a top: a cluster takes the main line in low
+# (inputs sit under the buttons) and gives it out high (outputs sit under the header), so straight links between
+# clusters would lift every cluster ~100 units, a staircase over the whole tree
+CL_ALIGN_TOL = 8 * SOCK_DY
 _SCALE = [1.0]                   # node.dimensions / view units (the UI scale), set per tree by _measure_scale
 _SPLIT = [True]                  # split Group Inputs (layout_clusters' split_inputs), read by _layout_block
 
@@ -552,17 +556,19 @@ def _align_rows(tree, cols, S):
                 | {(top[k] - off, top[k] > -1.0) for k, off, lo, hi in edge.values() if lo < i < hi})
     # field nodes hang from what they use them (the flow node on the main line), flow nodes follow what feeds them
     pull = {k for k in S if not _is_flow(tree.nodes[k])}
-    return _sweep(cols, ins, outs, hs, GAP_Y, rows, pin=pin, pull=pull)
+    # and never pull it: five field nodes under one flow node would otherwise outvote it and drag the line up
+    return _sweep(cols, ins, outs, hs, GAP_Y, rows, main=S - pull, pin=pin, pull=pull)
 
 
-def _sweep(cols, ins, outs, hs, gap, rows=None, main=(), pin=None, pull=()):
+def _sweep(cols, ins, outs, hs, gap, rows=None, main=(), pin=None, pull=(), tol=0.0, level=False):
     """Tops for the items of `cols` (lists, left to right, each in its top-down order). ins[k] / outs[k]:
     [(other item, d, flow)], the link straight when top[target] = top[source] - d. Each item moves to its preferred
     link (a flow link first, else the median), from what feeds it, or for the items in `pull` (and the ones fed by
     nothing) from what they feed, as close as the column order and gaps allow; passes in both directions let the
     moves settle. rows(column index, top): [(height, ceiling)] that must stay clear in that column; every item goes
     under a ceiling. Items in `main` follow links to other `main` items when they have some, and win over the
-    others when the column order makes them compete. pin: {item: wanted top} that wins the same way.
+    others when the column order makes them compete. pin: {item: wanted top} that wins the same way. tol: a flow link
+    bending less than this shares the other item's top instead. level: the `main` items run on one row.
     Returns {item: top}, the highest at 0."""
     top = {}
     for c in cols:
@@ -570,20 +576,38 @@ def _sweep(cols, ins, outs, hs, gap, rows=None, main=(), pin=None, pull=()):
         for k in c:
             top[k] = y
             y -= hs[k] + gap
+    # an item is anchored when something placed feeds it (a pin, the main chain, or an anchored item); an item fed
+    # only by unanchored ones (a side branch reached through lanes) follows what it feeds instead, else the branch
+    # just follows itself and stays wherever it started
+    anch = set(pin or ()) | set(main)
+    for c in cols:
+        for k in c:
+            if any(a in anch for a, _, _ in ins[k]):
+                anch.add(k)
+    # level: the main items run on one row. Where the main chain jumps over columns on a lane, nothing links the two
+    # main items it joins, and each part would float on its own: a level link (same top) joins them
+    ms = [k for c in cols for k in c if k in main] if level else []
+    if len(ms) > 1:
+        ins, outs = {k: list(v) for k, v in ins.items()}, {k: list(v) for k, v in outs.items()}
+        for a, b_ in zip(ms, ms[1:]):
+            if not any(x[0] == a for x in ins[b_]):
+                ins[b_].append((a, 0.0, True))
+                outs[a].append((b_, 0.0, True))
     for p in range(6):
         for i, c in (enumerate(cols) if p % 2 == 0 else reversed(list(enumerate(cols)))):
             want, wt = [], []
             for k in c:
                 if pin and k in pin:
                     want.append(pin[k])
-                    wt.append(1e3)
+                    wt.append(1e5)
                     continue
-                ii = (k in main and [x for x in ins[k] if x[0] in main]) or ins[k]
+                ii = ((k in main and [x for x in ins[k] if x[0] in main]) or [x for x in ins[k] if x[0] in anch]
+                      or ins[k])
                 oo = (k in main and [x for x in outs[k] if x[0] in main]) or outs[k]
                 up = [(f, top[a] - d, top[a]) for a, d, f in ii]
                 down = [(f, top[b_] + d, top[b_]) for b_, d, f in oo]
-                cand = (down or up) if k in pull else (up or down)
-                vs = sorted((v, r) for f, v, r in cand if f)
+                cand = (down or up) if k in pull or k not in anch else (up or down)
+                vs = sorted((r if abs(v - r) <= tol else v, r) for f, v, r in cand if f)
                 if not vs:                     # field links: share the other node's top when that bends them little
                     vs = sorted((r if abs(v - r) <= ALIGN_TOL else v, r) for _, v, r in cand)
                 want.append(vs[(len(vs) - 1) // 2][0] if vs else top[k])
@@ -639,7 +663,8 @@ def _align_blocks(tree, blocks, cid, ccol, by_col, gap, main):
         flow = l.from_socket.type in FLOW_TYPES
         ins[j].append((i, sb - sa, flow))
         outs[i].append((j, sb - sa, flow))
-    return _sweep([by_col[c] for c in sorted(by_col)], ins, outs, {i: blocks[i][2] for i in ccol}, gap, main=main)
+    return _sweep([by_col[c] for c in sorted(by_col)], ins, outs, {i: blocks[i][2] for i in ccol}, gap, main=main,
+                  tol=CL_ALIGN_TOL, level=True)
 
 
 def _layout_block(tree, ms, preds, succs, reroutes=True):
@@ -1138,17 +1163,22 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
         nxt = [ccol[s] for s in cs[i] if ccol[s] > ccol[i]]
         if nxt:
             ccol[i] = min(nxt) - 1
-    # main chain: the longest chain of flow clusters ending at the sink
-    isflow = {i: any(_is_flow(tree.nodes[k]) for k in ms) for i, (_, ms) in enumerate(clusters)}
+    # main chain: the longest chain of clusters linked by flow (Geometry / Shader) links ending at the sink. Over
+    # field links it would follow a cluster that only feeds a value while the geometry comes from another one.
+    fp = {i: set() for i in range(len(clusters))}
+    for l in tree.links:
+        a, b_ = l.from_node.name, l.to_node.name
+        if a in cid and b_ in cid and cid[a] != cid[b_] and not l.is_muted and l.from_socket.type in FLOW_TYPES:
+            fp[cid[b_]].add(cid[a])
     depth = {}
     for i in sorted(ccol, key=lambda i: (ccol[i], first[i])):
-        depth[i] = 1 + max((depth[p] for p in cp[i] if p in depth and isflow[p] and ccol[p] < ccol[i]), default=0)
+        depth[i] = 1 + max((depth[p] for p in fp[i] if p in depth and ccol[p] < ccol[i]), default=0)
     main = set()
     if sink in cid:
         cur = cid[sink]
         while cur not in main:                      # clusters need not be convex: guard against cycles
             main.add(cur)
-            flow_p = [p for p in cp[cur] if p not in main and isflow[p]]
+            flow_p = [p for p in fp[cur] if p not in main]
             if not flow_p:
                 break
             cur = max(flow_p, key=lambda p: (depth.get(p, 0), ccol[p]))
