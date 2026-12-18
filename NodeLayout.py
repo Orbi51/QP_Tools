@@ -29,6 +29,7 @@ MIN_CLUSTER = 4
 FRAME_TOP, SUB_FRAME_TOP = 30.0, 38.0   # frame top above its top nodes; extra when the top row is a sub-frame (5.2)
 LANE_GAP = 26.0                        # lane above the frame / lane under it
 MAX_MERGED = 14
+MIN_STEP, MAX_STEP = 8, 30          # auto_steps: smaller steps join a neighbor, up to this size
 FLOW_TYPES = {'GEOMETRY', 'SHADER'}
 # reroutes of these types can break the tree (an Image reroute in a 5.2 shader group drops every socket of its group
 # nodes); such links are routed directly
@@ -1420,20 +1421,20 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
     for i in sorted(ox, key=lambda i: (-ccol[i], i)):
         if i in main or not cs[i]:
             continue
-        x = min(ox[s] for s in cs[i]) - gap_x - blocks[i][1]
-        y = top[i]
-        while x > ox[i] + 1:
-            y = top[i]                                  # drop under what is in the way, within the floor
+        sx = min(ox[s] for s in cs[i]) - gap_x - blocks[i][1]
+        sy = top[i]
+        while sx > ox[i] + 1:
+            sy = top[i]                                 # drop under what is in the way, within the floor
             for _ in range(len(ox)):
-                b = blockers(i, x, y)
+                b = blockers(i, sx, sy)
                 if not b:
                     break
-                y = min(top[j] - blocks[j][2] - gap_y - ftop(i) for j in b)
-            if not blockers(i, x, y) and y - blocks[i][2] >= floor:
+                sy = min(top[j] - blocks[j][2] - gap_y - ftop(i) for j in b)
+            if not blockers(i, sx, sy) and sy - blocks[i][2] >= floor:
                 break
-            x -= BEND_STEP
-        if x > ox[i] + 1 and cost_at(i, x, y) < cost_at(i, ox[i], top[i]):
-            ox[i], top[i] = x, y
+            sx -= BEND_STEP
+        if sx > ox[i] + 1 and cost_at(i, sx, sy) < cost_at(i, ox[i], top[i]):
+            ox[i], top[i] = sx, sy
             slid.append(i)
     loc, specs, H = {}, [], 0.0
     for c, ids in by_col.items():
@@ -1544,7 +1545,7 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
     return loc, max(x - gap_x, 0.0), H, specs, len(main), len(ys)
 
 
-def layout_clusters(tree, clusters=None, frames=True, split_inputs=True, keep_frames=True, only=None):
+def layout_clusters(tree, clusters=None, frames=True, split_inputs=True, keep_frames=True, only=None, steps=False):
     """Lay out `tree` in labelled clusters. clusters: [(label, [node names])] or None for auto_clusters().
     Existing reroutes are dissolved first (the layout adds its own), so running it again gives the same result
     instead of turning old reroutes into clusters of their own. keep_frames=False ignores the existing frames
@@ -1569,7 +1570,7 @@ def layout_clusters(tree, clusters=None, frames=True, split_inputs=True, keep_fr
         _drop_frames(tree, only)
     nodes, preds, succs, order = _graph(tree, only)
     if clusters is None:
-        clusters = auto_clusters(tree, only)
+        clusters = auto_steps(tree, only) if steps else auto_clusters(tree, only)
     pos = {k: i for i, k in enumerate(order)}
     clusters = [(lab, sorted(ms, key=lambda k: pos[k])) for lab, ms in clusters if ms]
     cid = {k: i for i, (_, ms) in enumerate(clusters) for k in ms}
@@ -1634,6 +1635,90 @@ def layout_clusters(tree, clusters=None, frames=True, split_inputs=True, keep_fr
                 _set_loc(n, x + anchor[0] - x0, y + anchor[1] - y0)
     _snap_to_grid(tree, only)
     return {"clusters": len(clusters), "main": main, "lanes": lane}
+
+
+def auto_steps(tree, only=None):
+    """[(label, [node names])]: auto_clusters grouped into steps that read as functions, one geometry in, one out.
+    A step is a run of clusters passing geometry on from one to the next with no branch or merge (a sampler's
+    geometry input does not count: it makes a value), with the side clusters that only feed it. A step under
+    MIN_STEP nodes joins its only neighbor along the flow, up to MAX_STEP nodes. Each step is laid out as a tree of
+    its own clusters (_layout_region), so clusters sit close inside a step and steps apart."""
+    clusters = auto_clusters(tree, only)
+    nodes, preds, succs, order = _graph(tree, only)
+    pos = {k: i for i, k in enumerate(order)}
+    cid = {k: i for i, (_, ms) in enumerate(clusters) for k in ms}
+    gp, gs = {}, {}                                     # geometry passed on between clusters
+    for l in tree.links:
+        a_, b_ = l.from_node.name, l.to_node.name
+        if (l.is_muted or a_ not in cid or b_ not in cid or cid[a_] == cid[b_] or l.from_socket.type not in FLOW_TYPES
+                or l.from_node.bl_idname == 'NodeGroupInput'
+                or not (l.to_node.bl_idname in ('NodeGroupOutput', 'ShaderNodeOutputMaterial')
+                        or any(o.type in FLOW_TYPES and o.enabled for o in l.to_node.outputs))):
+            continue
+        gs.setdefault(cid[a_], set()).add(cid[b_])
+        gp.setdefault(cid[b_], set()).add(cid[a_])
+    cs = {}                                             # any link between clusters
+    for k, ss in succs.items():
+        for s_ in ss:
+            if k in cid and s_ in cid and cid[k] != cid[s_] and tree.nodes[k].bl_idname != 'NodeGroupInput':
+                cs.setdefault(cid[k], set()).add(cid[s_])
+    first = {i: min(pos[k] for k in ms) for i, (_, ms) in enumerate(clusters)}
+    ids = sorted(range(len(clusters)), key=lambda i: first[i])
+    step, run = {}, {}
+    for i in ids:                                       # runs along the geometry, no branch or merge, to MAX_STEP
+        ps = gp.get(i, set())
+        if len(ps) == 1:
+            p = next(iter(ps))
+            if (len(gs.get(p, ())) == 1 and p in step
+                    and run[step[p]] + _size(tree, clusters[i][1]) <= MAX_STEP):
+                step[i] = step[p]
+                run[step[i]] += _size(tree, clusters[i][1])
+                continue
+        if i in gp or i in gs:
+            step[i] = i
+            run[i] = _size(tree, clusters[i][1])
+    for i in reversed(ids):                             # side clusters join the first step they feed
+        if i not in step:
+            tgt = [step[s_] for s_ in cs.get(i, ()) if s_ in step]
+            step[i] = min(tgt, key=lambda c: first[c]) if tgt else i
+    members = {}
+    for i in ids:
+        members.setdefault(step[i], []).extend(clusters[i][1])
+    sp, ss = {}, {}
+    for a_, bs in gs.items():
+        for b_ in bs:
+            if step[a_] != step[b_]:
+                ss.setdefault(step[a_], set()).add(step[b_])
+                sp.setdefault(step[b_], set()).add(step[a_])
+    changed = True
+    while changed:
+        changed = False
+        for c in sorted(members, key=lambda c: first[c]):
+            if c not in members or _size(tree, members[c]) >= MIN_STEP:
+                continue
+            for nb in (ss.get(c, set()), sp.get(c, set())):
+                if len(nb) != 1:
+                    continue
+                t = next(iter(nb))
+                if t not in members or _size(tree, members[t]) + _size(tree, members[c]) > MAX_STEP:
+                    continue
+                members[t] = members[t] + members.pop(c)
+                for d in (ss, sp):
+                    for k in list(d):
+                        d[k] = {t if x == c else x for x in d[k]} - {k}
+                    d.setdefault(t, set()).update(x for x in d.pop(c, set()) if x != t)
+                changed = True
+                break
+    out = []
+    for c, ms in sorted(members.items(), key=lambda kv: first[kv[0]]):
+        ms = sorted(ms, key=lambda k: pos[k])
+        out.append((_label(tree, ms), ms))
+    return out
+
+
+def layout_steps(tree, only=None):
+    """Prototype: layout_clusters on auto_steps, without frames (the steps read by spacing alone)."""
+    return layout_clusters(tree, frames=False, keep_frames=False, only=only, steps=True)
 
 
 def layout_detached(tree, **kw):
