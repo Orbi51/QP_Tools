@@ -46,6 +46,9 @@ COST_H = 15.0                    # layout cost of one unit of height: 15 keeps t
 IMPROVE_PASSES = 4               # rounds of cluster moves tried by _improve
 LANE_SKIP = 2                    # a link between clusters runs on a lane (reroutes) only past this many columns:
                                  # one skipped column is drawn directly, reroutes there make it dip and hard to follow
+BEND_STEP = 40.0                 # how far a blocked bend moves left before trying again
+TRUNK_GAP = 40.0                 # trunks of different lanes in one gap keep this far apart
+DIRECT_BEND = 1200.0             # a direct link this long that changes height runs level and bends late
 BEND_DX = 160.0                  # a lane bends into its target this far before it, where nothing is in the way
 _SCALE = [1.0]                   # node.dimensions / view units (the UI scale), set per tree by _measure_scale
 _SPLIT = [True]                  # split Group Inputs (layout_clusters' split_inputs), read by _layout_block
@@ -720,30 +723,53 @@ def _lane_y(ys, yts, spans, used=()):
     return min((y for y in cand if free(y)), key=lambda y: (abs(y - ys) + sum(abs(y - t) for t in yts), abs(y - ys)))
 
 
-def _bend(tree, tn, ty, ly, gx, src, boxes, loc, only, trunk):
-    """Where a lane at height ly, arriving at the gap gx, turns into its target node tn (socket height ty): it runs
-    on to the rightmost x before tn from which the bend up or down to the socket is clear of nodes (boxes: (x0, x1,
-    top, bottom) of the nodes in tn's column), so the wire stays level as long as it can and climbs only at the end.
-    If nothing is clear past the gap and the lane has several targets in that column (trunk), it turns down or up
-    the gap to the socket's height, a trunk they share, when that row is clear to the socket; else it bends from
-    the gap as is.
+def _bend(tree, tn, ty, ly, gx, src, boxes, loc, only, trunks=None, lane=None, level=True):
+    """Where a wire running level at height ly from x = gx (a lane arriving at a gap, or a direct link leaving its
+    socket) turns into its target node tn (socket height ty): at the rightmost x before tn from which the drawn
+    curve to the socket, and the level run up to it, pass clear of every node (boxes: (x0, x1, top, bottom)), so
+    the wire stays level as long as it can and climbs only at the end.
+    trunks ({gap x: [(x, low, high, lane)]}): when no bend is clear, a lane turns down or up a vertical trunk in the
+    gap to the socket's height (its targets in that column share it; other lanes' trunks keep TRUNK_GAP away) if
+    that row is clear to the socket. Otherwise nothing is added.
+    level=False: only the bend has to be clear (a direct link: its level run crosses what the plain link crossed).
     Adds the reroutes; returns the output the target links from."""
     tx = loc[tn.name][0]
-    lo_y, hi_y = min(ly, ty) - 10, max(ly, ty) + 10
+    if abs(ty - ly) < 1.0:
+        return src
+    near = [b for b in boxes if b[0] < tx - 1 and b[1] > gx and b[3] - 10 < max(ly, ty) and min(ly, ty) < b[2] + 10]
 
-    def hits(x0, x1, y0, y1):
-        return [b for b in boxes if b[0] < x1 and x0 < b[1] and b[3] < y1 and y0 < b[2]]
-    bx = tx - BEND_DX
-    while bx > gx:
-        blk = hits(bx, tx - 1, lo_y, hi_y) + hits(gx, bx, ly - 10, ly + 10)
-        if not blk:
-            break
-        bx = min(min(b[0] for b in blk), bx) - BEND_DX      # always left of the blocking node
+    def level_hit(x0, x1, y):
+        return any(b[0] < x1 and x0 < b[1] and b[3] - 10 < y < b[2] + 10 for b in near)
+
+    def curve_hit(x0, y0, x1, y1):                     # Blender's noodle: handles half the run, level
+        h = (x1 - x0) * 0.5
+        for k in range(1, 12):
+            t = k / 12.0
+            u = 1.0 - t
+            x = u ** 3 * x0 + 3 * u * u * t * (x0 + h) + 3 * u * t * t * (x1 - h) + t ** 3 * x1
+            y = (u ** 3 + 3 * u * u * t) * y0 + (3 * u * t * t + t ** 3) * y1
+            if any(b[0] - 10 < x < b[1] + 10 and b[3] - 10 < y < b[2] + 10 for b in near):
+                return True
+        return False
     pts = []
-    if bx > gx:
+    bx = tx - BEND_DX
+    while bx > gx + 1 and ((level and level_hit(gx, bx, ly)) or curve_hit(bx, ly, tx, ty)):
+        bx -= BEND_STEP
+    if bx > gx + 1:
         pts = [(bx, ly)]
-    elif trunk and abs(ty - ly) > LANE_GAP and not hits(gx, tx - 1, ty - 10, ty + 10):
-        pts = [(gx, ty)]
+    elif trunks is not None and abs(ty - ly) > LANE_GAP and not level_hit(gx, tx - 1, ty):
+        lo_y, hi_y = min(ly, ty), max(ly, ty)
+        here = trunks.setdefault(gx, [])
+        x = next((t[0] for t in here if t[3] == lane), None)
+        for n in range(9):
+            if x is not None:
+                break
+            c = gx + TRUNK_GAP * ((n + 1) // 2) * (1 if n % 2 else -1)
+            if all(abs(c - t[0]) >= TRUNK_GAP or t[2] < lo_y or hi_y < t[1] for t in here):
+                x = c
+        if x is not None:
+            here.append((x, lo_y, hi_y, lane))
+            pts = ([(x, ly)] if x != gx else []) + [(x, ty)]
     for p in pts:
         r = tree.nodes.new("NodeReroute")
         if only is not None:
@@ -1399,11 +1425,9 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
         if n.bl_idname == 'NodeReroute':
             return loc[n.name][1]
         return loc[n.name][1] - (_out_y(n, ident) if out else _in_y(n, ident))
-    boxes = {}                                             # column -> boxes of its nodes, for the bends
-    for k, (lx, ly_) in loc.items():
-        n = tree.nodes[k]
-        if n.bl_idname != 'NodeReroute' and k in cid:
-            boxes.setdefault(ccol[cid[k]], []).append((lx, lx + _w(n), ly_, ly_ - _h(n)))
+    boxes = [(lx, lx + _w(tree.nodes[k]), ly_, ly_ - _h(tree.nodes[k]))      # every node, for the bends
+             for k, (lx, ly_) in loc.items() if tree.nodes[k].bl_idname != 'NodeReroute']
+    trunks = {}
     used = {}                                              # gap -> heights of the lanes through it
     ys = set()
     for _, lo, a, sid, ls in sorted(jobs, key=lambda j: (j[0], j[1], j[2], j[3])):
@@ -1430,7 +1454,21 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
         for l in ls:
             cb = ccol[cid[l.to_node.name]]
             _relink(tree, l, _bend(tree, l.to_node, sock_y(l.to_node, l.to_socket.identifier, False), ly, gapx[cb],
-                                   chain[cb], boxes.get(cb, ()), loc, only, ncb[cb] > 1))
+                                   chain[cb], boxes, loc, only, trunks if ncb[cb] > 1 else None, (a, sid)))
+    # a long direct link between clusters that climbs or drops a lot runs level from its socket and bends late too
+    for l in list(tree.links):
+        na, nb = l.from_node, l.to_node
+        if (na.name not in cid or nb.name not in cid or cid[na.name] == cid[nb.name] or l.is_muted
+                or na.bl_idname in ('NodeReroute', 'NodeGroupInput') or nb.bl_idname == 'NodeReroute'
+                or l.from_socket.bl_idname in NO_REROUTE):
+            continue
+        sx, sy = loc[na.name][0] + _w(na), sock_y(na, l.from_socket.identifier, True)
+        ty = sock_y(nb, l.to_socket.identifier, False)
+        if loc[nb.name][0] - sx < DIRECT_BEND or abs(ty - sy) < 2 * LANE_GAP:
+            continue
+        out = _bend(tree, nb, ty, sy, sx, l.from_socket, boxes, loc, only, level=False)
+        if out is not l.from_socket:
+            _relink(tree, l, out)
     return loc, max(x - gap_x, 0.0), H, specs, len(main), len(ys)
 
 
