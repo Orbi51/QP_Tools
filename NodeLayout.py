@@ -8,6 +8,7 @@ down so their links run straight where they can, and links that skip two or more
 it again gives the same result. Each cluster gets its own Group Input showing only the sockets it uses.
 Works on geometry, shader and other node trees.
 """
+import bisect
 import sys
 import time
 
@@ -694,6 +695,35 @@ def _align_blocks(xl, blocks, ccol, by_col, gap, main):
                   first=main, tol=CL_ALIGN_TOL, level=True)
 
 
+def _lane_y(ys, yts, spans, used=()):
+    """Height of a lane from a socket at ys to sockets at yts: of the heights clear of the clusters it crosses
+    (spans: [(bottom, top)], margins included) and LANE_GAP from the lanes already there (used), the one with the
+    least vertical travel; on a tie, the one nearest the source. Straight when ys is free; in a gap between
+    clusters, under them or over them otherwise (over everything is always free)."""
+    blocked = [(lo, hi) for lo, hi in spans] + [(u - LANE_GAP + 0.1, u + LANE_GAP - 0.1) for u in used]
+    blocked.sort()
+    merged = []                                        # disjoint open intervals, bottom to top
+    for lo, hi in blocked:
+        if merged and lo < merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], hi)
+        else:
+            merged.append([lo, hi])
+    los = [m[0] for m in merged]
+
+    def free(y):
+        n = bisect.bisect_left(los, y) - 1
+        return n < 0 or not merged[n][0] < y < merged[n][1]
+    cand = {ys, *yts, *(e for m in merged for e in m)}
+    return min((y for y in cand if free(y)), key=lambda y: (abs(y - ys) + sum(abs(y - t) for t in yts), abs(y - ys)))
+
+
+def _spans(by_col, top, blocks, ftop):
+    """{column: [(bottom, top)]} of the clusters a lane must keep clear of, LANE_GAP around their frames.
+    ftop(i): frame top above cluster i's top."""
+    return {c: [(top[i] - blocks[i][2] - LANE_GAP, top[i] + ftop(i) + LANE_GAP) for i in ids]
+            for c, ids in by_col.items()}
+
+
 def _columns(by_col, blocks, gap_x):
     """Compact column per cluster (empty columns dropped), column x and width, for {column: [clusters]}."""
     cc, colx, colw, x = {}, [], [], 0.0
@@ -709,11 +739,12 @@ def _columns(by_col, blocks, gap_x):
 
 def _layout_cost(xl, blocks, cc, colx, colw, top, main, ftop):
     """What a cluster arrangement costs: the length of every link between clusters, socket to socket, a link that
-    skips columns going up over the crossed clusters on its lane, vertical runs counted COST_V times (bends are
-    harder to follow than straight runs), plus COST_H per unit of height. ftop: frame top above a block's top."""
-    ctop = {}
+    skips columns running on its lane (_lane_y), vertical runs counted COST_V times (bends are harder to follow
+    than straight runs), plus COST_H per unit of height. ftop: frame top above a block's top."""
+    by_c = {}
     for i, c in cc.items():
-        ctop[c] = max(ctop.get(c, -1e9), top[i] + ftop)
+        by_c.setdefault(c, []).append(i)
+    sp = _spans(by_c, top, blocks, lambda i: ftop)
     total = 0.0
     for i, j, sa, sb, _, direct, axl, bxl in xl:
         ci, cj = cc[i], cc[j]
@@ -721,7 +752,7 @@ def _layout_cost(xl, blocks, cc, colx, colw, top, main, ftop):
         bx = colx[cj] + (colw[cj] - blocks[j][1]) * 0.5 * (j not in main) + bxl
         ay, by = top[i] + sa, top[j] + sb
         if cj - ci > 1 and not direct:
-            ly = max(ctop[c] for c in range(ci + 1, cj)) + LANE_GAP
+            ly = _lane_y(ay, (by,), [s for c in range(ci + 1, cj) for s in sp[c]])
             total += abs(bx - ax) + COST_V * (abs(ly - ay) + abs(ly - by))
         else:
             total += abs(bx - ax) + COST_V * abs(by - ay)
@@ -1307,10 +1338,10 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
             if len(clusters[i][1]) > 1:
                 specs.append((clusters[i][0], list(bl), nested))
             H = max(H, h - oy)
-    # links that skip cluster columns run on lanes above the clusters, through reroutes in the gaps. One lane per
-    # source socket (its far targets branch off it). Shortest jumps first, each lane takes the lowest height above the
-    # frames it crosses that no lane already uses over its stretch (it can slot under a higher lane once the lanes
-    # in between have ended), so short links hug the frames and only long ones run high.
+    # links that skip cluster columns run on lanes, through reroutes in the gaps. One lane per source socket (its
+    # far targets branch off it). Shortest jumps first, each lane runs straight at its source's height when that is
+    # clear of the clusters it crosses and of the lanes already there, else at the clear height nearest its ends
+    # (_lane_y): in a gap between clusters, under them, or over them.
     gapx = [colx[c] - gap_x * 0.5 for c in range(ncol)]
     by_src = {}
     for l in list(tree.links):
@@ -1324,20 +1355,21 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
     for (a, sid), ls in by_src.items():
         lo, hi = ccol[cid[a]] + 1, max(ccol[cid[l.to_node.name]] for l in ls)
         jobs.append((hi - lo, lo, a, sid, ls))
-    ctop = [0.0] * ncol                                    # top of each column: its highest cluster's frame
-    for c, ids in by_col.items():
-        ctop[c] = max(top[i] + (FRAME_TOP + SUB_FRAME_TOP * _depth(blocks[i][3])
-                                if frames and len(clusters[i][1]) > 1 else 0.0) for i in ids)
+    sp = _spans(by_col, top, blocks, lambda i: (FRAME_TOP + SUB_FRAME_TOP * _depth(blocks[i][3])
+                                                if frames and len(clusters[i][1]) > 1 else 0.0))
+
+    def sock_y(n, ident, out):
+        if n.bl_idname == 'NodeReroute':
+            return loc[n.name][1]
+        return loc[n.name][1] - (_out_y(n, ident) if out else _in_y(n, ident))
     used = {}                                              # gap -> heights of the lanes through it
     ys = set()
     for _, lo, a, sid, ls in sorted(jobs, key=lambda j: (j[0], j[1], j[2], j[3])):
         hi = max(ccol[cid[l.to_node.name]] for l in ls)
-        ly = max(ctop[c] + LANE_GAP for c in range(lo, hi))
-        while True:
-            hit = [y_ for g in range(lo, hi + 1) for y_ in used.get(g, ()) if abs(y_ - ly) < LANE_GAP - 0.1]
-            if not hit:
-                break
-            ly = max(hit) + LANE_GAP
+        ly = _lane_y(sock_y(tree.nodes[a], sid, True),
+                     [sock_y(l.to_node, l.to_socket.identifier, False) for l in ls],
+                     [s_ for c in range(lo, hi) for s_ in sp.get(c, ())],
+                     [y_ for g in range(lo, hi + 1) for y_ in used.get(g, ())])
         for g in range(lo, hi + 1):
             used.setdefault(g, []).append(ly)
         ys.add(round(ly))
