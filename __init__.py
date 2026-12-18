@@ -44,6 +44,7 @@ modules = [
     "quick_asset_library",
     "GlobalControls",
     "qp_tools_panel",
+    "InstanceEdits",  # after qp_tools_panel: its sub-panel needs QP_PT_main_panel registered first
 ]
 
 # Import modules

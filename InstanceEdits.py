@@ -6,6 +6,8 @@ box, edited in Edit Mode. A geometry-nodes modifier placed last in the target's 
 procedural twin (matched by the instance `id`) and rebuilds it from an asset palette at the box's transform.
 Plan: tasks/instance_edits_plan.md (local).
 """
+import sys
+
 import bpy
 from mathutils import Matrix, Vector
 
@@ -387,9 +389,18 @@ def asset_index(edits, ref):
     return len(assets) - 1
 
 
+def slot_signature(edits):
+    """Changes whenever a palette or asset name changes (then qp_slot must be recomputed)."""
+    palette = palette_of(edits)
+    names = sorted(o.name for o in palette.objects) if palette else []
+    assets = [getattr(e.get("ob"), "name", "") for e in edits.get("qp_assets", [])]
+    return "|".join(names) + "#" + "|".join(assets)
+
+
 def refresh_slots(edits):
     """Recompute qp_slot from qp_asset with the palette's current alphabetical order. Returns the boxes changed."""
     mesh, palette = edits.data, palette_of(edits)
+    edits["qp_slot_sig"] = slot_signature(edits)
     if "qp_asset" not in mesh.attributes or palette is None:
         return 0
     order = sorted(o.name for o in palette.objects)
@@ -486,15 +497,510 @@ def make_box(instance_id, asset, matrix, bmin, size):
             "corners": box_corners(matrix, bmin, size)}
 
 
-# Registration (operators and panel arrive in milestone 2)
-classes = ()
+
+
+# ---------------------------------------------------------------- edit session logic (no UI: testable headless)
+
+UNTOUCHED_REL = 2e-6   # corners within float32 rounding of their creation place = untouched
+
+
+def is_edits_object(ob):
+    return ob is not None and ob.type == "MESH" and "qp_edits_version" in ob.keys()
+
+
+def target_of(edits):
+    for con in edits.constraints:
+        if con.type == "COPY_TRANSFORMS" and con.target is not None:
+            return con.target
+    return None
+
+
+def resolve_target(ob):
+    """The scatter object for ob: ob itself, or the target of an Edits object."""
+    if is_edits_object(ob):
+        return target_of(ob)
+    return ob
+
+
+def procedural_instances(target, context):
+    """Instances as the scatter makes them (edits switched off while reading)."""
+    mod = find_modifier(target)
+    use = get_modifier_input(mod, "Use Edits") if mod else None
+    if use:
+        set_modifier_input(mod, "Use Edits", False)
+    context.view_layer.update()
+    data = read_instances(target, context.evaluated_depsgraph_get())
+    if use:
+        set_modifier_input(mod, "Use Edits", True)
+        context.view_layer.update()
+    return data
+
+
+def add_edits(target, data, indices, depsgraph):
+    """Add a box for each picked instance index not already edited. Returns (edits object, new box count)."""
+    mod = setup(target)
+    edits = get_modifier_input(mod, "Edits Object")
+    boxes = read_boxes(edits.data)
+    have = {b["id"] for b in boxes}
+    bounds = {}
+    new = []
+    for i in indices:
+        iid = data["ids"][i]
+        if iid in have:
+            continue
+        have.add(iid)
+        k = data["ref_index"][i]
+        ref = data["refs"][k] if 0 <= k < len(data["refs"]) else None
+        if k not in bounds:
+            bounds[k] = reference_bounds(ref, depsgraph)
+        new.append(make_box(iid, asset_index(edits, ref), data["mats"][i], *bounds[k]))
+    if new:
+        write_boxes(edits, boxes + new)
+        mesh = edits.data   # select only the new boxes, ready for G / R / S
+        first = len(boxes) * 8
+        for v in mesh.vertices:
+            v.select = v.index >= first
+        for e in mesh.edges:
+            e.select = all(mesh.vertices[i].select for i in e.vertices)
+        for f in mesh.polygons:
+            f.select = all(mesh.vertices[i].select for i in f.vertices)
+    set_modifier_input(mod, "Use Edits", True)
+    return edits, len(new)
+
+
+def finish_edits(edits):
+    """Keep only real edits: drop untouched boxes, duplicated ids (first kept) and broken boxes. Returns counts."""
+    mesh = edits.data
+    total_verts = len(mesh.vertices)
+    boxes = read_boxes(mesh)
+    kept, seen, untouched, dupes = [], set(), 0, 0
+    for b in boxes:
+        if b["id"] in seen:
+            dupes += 1
+            continue
+        seen.add(b["id"])
+        ref = box_corners(b["orig"], b["bmin"], b["bsize"])
+        if all((c - r).length <= UNTOUCHED_REL * (1.0 + r.length) for c, r in zip(b["corners"], ref)):
+            untouched += 1
+            continue
+        kept.append(b)
+    broken = (total_verts - 8 * len(boxes)) // 8 if total_verts > 8 * len(boxes) else 0
+    write_boxes(edits, kept)
+    return {"kept": len(kept), "untouched": untouched, "duplicates": dupes, "broken": broken,
+            "stray_vertices": total_verts - 8 * len(boxes)}
+
+
+def enter_box_edit(context, edits):
+    """Make the Edits object active in Edit Mode with Individual Origins (previous pivot kept on the object)."""
+    if context.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    edits.hide_set(False)
+    for ob in context.selected_objects:
+        ob.select_set(False)
+    context.view_layer.objects.active = edits
+    edits.select_set(True)
+    ts = context.scene.tool_settings
+    if "qp_prev_pivot" not in edits.keys():
+        edits["qp_prev_pivot"] = ts.transform_pivot_point
+    ts.transform_pivot_point = "INDIVIDUAL_ORIGINS"
+    bpy.ops.object.mode_set(mode="EDIT")
+
+
+def leave_box_edit(context, edits):
+    if context.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    prev = edits.get("qp_prev_pivot")
+    if prev:
+        context.scene.tool_settings.transform_pivot_point = prev
+        del edits["qp_prev_pivot"]
+
+
+# ---------------------------------------------------------------- picking (screen space)
+
+def _project(context, points):
+    """World points (N, 3) -> region pixels (N, 2) and a visible mask."""
+    import numpy as np
+    region, rv3d = context.region, context.region_data
+    pm = np.array(rv3d.perspective_matrix, dtype=np.float64)
+    hom = np.c_[points, np.ones(len(points))] @ pm.T
+    w = hom[:, 3]
+    vis = w > 1e-6
+    w = np.where(vis, w, 1.0)
+    xy = np.c_[(hom[:, 0] / w * 0.5 + 0.5) * region.width, (hom[:, 1] / w * 0.5 + 0.5) * region.height]
+    vis &= (np.abs(hom[:, 2] / w) <= 1.0)
+    return xy, vis
+
+
+class _PickData:
+    """Pickable instances of a target: world bbox centres and world bbox corners, edited ones excluded."""
+
+    def __init__(self, context, target):
+        import numpy as np
+        self.target = target
+        self.data = procedural_instances(target, context)
+        self.ok = bool(self.data and self.data["ids"] is not None)
+        if not self.ok:
+            return
+        dg = context.evaluated_depsgraph_get()
+        mod = find_modifier(target)
+        edits = get_modifier_input(mod, "Edits Object") if mod else None
+        done = {b["id"] for b in read_boxes(edits.data)} if edits else set()
+        bounds = {}
+        W = target.matrix_world
+        self.index, self.centres, self.boxes = [], [], []
+        for i, (iid, m, k) in enumerate(zip(self.data["ids"], self.data["mats"], self.data["ref_index"])):
+            if iid in done:
+                continue
+            if k not in bounds:
+                refs = self.data["refs"]
+                bounds[k] = reference_bounds(refs[k] if 0 <= k < len(refs) else None, dg)
+            bmin, size = bounds[k]
+            wm = W @ m
+            self.index.append(i)
+            self.centres.append(tuple(wm @ (bmin + size / 2)))
+            self.boxes.append(box_corners(wm, bmin, size))
+        self.centres = np.array(self.centres, dtype=np.float64).reshape(-1, 3)
+
+    def in_rect(self, context, x0, y0, x1, y1):
+        xy, vis = _project(context, self.centres)
+        lo_x, hi_x, lo_y, hi_y = min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1)
+        m = vis & (xy[:, 0] >= lo_x) & (xy[:, 0] <= hi_x) & (xy[:, 1] >= lo_y) & (xy[:, 1] <= hi_y)
+        return {self.index[j] for j in m.nonzero()[0]}
+
+    def at_mouse(self, context, x, y, radius=30.0):
+        """Instance under the mouse: the ray's hit if it is one of ours, else the nearest centre within radius px."""
+        import numpy as np
+        from bpy_extras import view3d_utils
+        region, rv3d = context.region, context.region_data
+        o = view3d_utils.region_2d_to_origin_3d(region, rv3d, (x, y))
+        d = view3d_utils.region_2d_to_vector_3d(region, rv3d, (x, y))
+        hit, _loc, _n, _f, _ob, mat = context.scene.ray_cast(context.evaluated_depsgraph_get(), o, d)
+        if hit and len(self.index):
+            W = self.target.matrix_world
+            t = np.array(mat.translation)
+            origins = np.array([tuple((W @ self.data["mats"][i]).translation) for i in self.index])
+            j = int(np.argmin(((origins - t) ** 2).sum(1)))
+            if ((origins[j] - t) ** 2).sum() < 1e-6:
+                return self.index[j]
+        if not len(self.index):
+            return None
+        xy, vis = _project(context, self.centres)
+        dist = ((xy - (x, y)) ** 2).sum(1)
+        dist[~vis] = np.inf
+        j = int(np.argmin(dist))
+        return self.index[j] if dist[j] <= radius * radius else None
+
+
+# ---------------------------------------------------------------- operators
+
+BOX_EDGES = ((0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7))
+
+
+class QP_OT_instance_edits_pick(bpy.types.Operator):
+    """Pick instances of the active scatter to edit them (click, Shift-click, drag a box; Enter / Space to edit)"""
+    bl_idname = "qp.instance_edits_pick"
+    bl_label = "Edit Instances"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        if not module_enabled or context.mode != "OBJECT" or context.area is None or context.area.type != "VIEW_3D":
+            return False
+        return resolve_target(context.active_object) is not None
+
+    def invoke(self, context, event):
+        target = resolve_target(context.active_object)
+        self.pick = _PickData(context, target)
+        if not self.pick.data:
+            self.report({"ERROR"}, f"'{target.name}' outputs no instances (are they realized?)")
+            return {"CANCELLED"}
+        if not self.pick.ok:
+            self.report({"ERROR"}, f"'{target.name}': its instances have no 'id' attribute, edits could not follow them")
+            return {"CANCELLED"}
+        self.selected = set()
+        self.press = None
+        self.drag = None
+        args = (self, context)
+        self._h3d = bpy.types.SpaceView3D.draw_handler_add(_draw_pick_3d, args, "WINDOW", "POST_VIEW")
+        self._h2d = bpy.types.SpaceView3D.draw_handler_add(_draw_pick_2d, args, "WINDOW", "POST_PIXEL")
+        context.window_manager.modal_handler_add(self)
+        self._header(context)
+        return {"RUNNING_MODAL"}
+
+    def _header(self, context):
+        context.area.header_text_set(
+            f"Edit Instances: {len(self.selected)} picked  |  Click / Shift-click / drag (Shift add, Ctrl remove)"
+            "  |  Enter / Space: edit  |  Esc: cancel")
+
+    def _cleanup(self, context):
+        bpy.types.SpaceView3D.draw_handler_remove(self._h3d, "WINDOW")
+        bpy.types.SpaceView3D.draw_handler_remove(self._h2d, "WINDOW")
+        context.area.header_text_set(None)
+        context.area.tag_redraw()
+
+    def modal(self, context, event):
+        context.area.tag_redraw()
+        if event.type in {"MIDDLEMOUSE", "WHEELUPMOUSE", "WHEELDOWNMOUSE", "TRACKPADPAN", "TRACKPADZOOM",
+                          "NDOF_MOTION"} or (event.type.startswith("NUMPAD") and event.type != "NUMPAD_ENTER"):
+            return {"PASS_THROUGH"}
+        if event.type == "ESC" and event.value == "PRESS":
+            self._cleanup(context)
+            return {"CANCELLED"}
+        if event.type in {"RET", "NUMPAD_ENTER", "SPACE"} and event.value == "PRESS":
+            self._cleanup(context)
+            return self._apply(context)
+        if event.type == "LEFTMOUSE":
+            if event.value == "PRESS":
+                self.press = (event.mouse_region_x, event.mouse_region_y)
+                self.drag = None
+            elif event.value == "RELEASE" and self.press:
+                x, y = event.mouse_region_x, event.mouse_region_y
+                if self.drag:
+                    got = self.pick.in_rect(context, *self.press, x, y)
+                    if event.ctrl:
+                        self.selected -= got
+                    elif event.shift:
+                        self.selected |= got
+                    else:
+                        self.selected = got
+                else:
+                    i = self.pick.at_mouse(context, x, y)
+                    if event.shift and i is not None:
+                        self.selected ^= {i}
+                    elif not event.shift:
+                        self.selected = {i} if i is not None else set()
+                self.press = self.drag = None
+                self._header(context)
+            return {"RUNNING_MODAL"}
+        if event.type == "MOUSEMOVE" and self.press:
+            x, y = event.mouse_region_x, event.mouse_region_y
+            if self.drag or abs(x - self.press[0]) + abs(y - self.press[1]) > 4:
+                self.drag = (x, y)
+            return {"RUNNING_MODAL"}
+        return {"RUNNING_MODAL"}
+
+    def _apply(self, context):
+        if not self.selected:
+            return {"CANCELLED"}
+        target = self.pick.target
+        edits, n = add_edits(target, self.pick.data, sorted(self.selected), context.evaluated_depsgraph_get())
+        enter_box_edit(context, edits)
+        self.report({"INFO"}, f"{n} instance(s) ready to edit: G / R / S, then Finish")
+        return {"FINISHED"}
+
+
+def _draw_pick_3d(op, context):
+    import gpu
+    from gpu_extras.batch import batch_for_shader
+    if not op.selected:
+        return
+    pos = []
+    lookup = {i: j for j, i in enumerate(op.pick.index)}
+    for i in op.selected:
+        c = op.pick.boxes[lookup[i]]
+        for a, b in BOX_EDGES:
+            pos += [tuple(c[a]), tuple(c[b])]
+    shader = gpu.shader.from_builtin("UNIFORM_COLOR")
+    batch = batch_for_shader(shader, "LINES", {"pos": pos})
+    gpu.state.line_width_set(2.0)
+    gpu.state.depth_test_set("NONE")
+    shader.uniform_float("color", (1.0, 0.55, 0.1, 1.0))
+    batch.draw(shader)
+    gpu.state.line_width_set(1.0)
+
+
+def _draw_pick_2d(op, context):
+    import gpu
+    from gpu_extras.batch import batch_for_shader
+    if not (op.press and op.drag):
+        return
+    (x0, y0), (x1, y1) = op.press, op.drag
+    pos = [(x0, y0), (x1, y0), (x1, y0), (x1, y1), (x1, y1), (x0, y1), (x0, y1), (x0, y0)]
+    shader = gpu.shader.from_builtin("UNIFORM_COLOR")
+    batch = batch_for_shader(shader, "LINES", {"pos": pos})
+    shader.uniform_float("color", (1.0, 1.0, 1.0, 0.8))
+    batch.draw(shader)
+
+
+class QP_OT_instance_edits_edit(bpy.types.Operator):
+    """Edit the existing instance edits (their boxes) in Edit Mode"""
+    bl_idname = "qp.instance_edits_edit"
+    bl_label = "Edit Boxes"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        t = resolve_target(context.active_object) if module_enabled else None
+        mod = find_modifier(t) if t else None
+        return context.mode == "OBJECT" and mod is not None and get_modifier_input(mod, "Edits Object") is not None
+
+    def execute(self, context):
+        mod = find_modifier(resolve_target(context.active_object))
+        set_modifier_input(mod, "Use Edits", True)
+        enter_box_edit(context, get_modifier_input(mod, "Edits Object"))
+        return {"FINISHED"}
+
+
+class QP_OT_instance_edits_finish(bpy.types.Operator):
+    """Leave box editing: keep only the instances you changed, restore the pivot"""
+    bl_idname = "qp.instance_edits_finish"
+    bl_label = "Finish"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return module_enabled and is_edits_object(context.active_object)
+
+    def execute(self, context):
+        edits = context.active_object
+        leave_box_edit(context, edits)
+        r = finish_edits(edits)
+        target = target_of(edits)
+        edits.select_set(False)
+        if target is not None:
+            target.select_set(True)
+            context.view_layer.objects.active = target
+        msg = f"{r['kept']} edit(s) kept"
+        if r["untouched"]:
+            msg += f", {r['untouched']} untouched removed"
+        if r["duplicates"]:
+            msg += f", {r['duplicates']} duplicate(s) removed (one box per instance)"
+        if r["stray_vertices"]:
+            msg += f", {r['stray_vertices']} stray / broken vertices removed"
+        self.report({"WARNING"} if r["duplicates"] or r["stray_vertices"] else {"INFO"}, msg)
+        return {"FINISHED"}
+
+
+class QP_OT_instance_edits_toggle(bpy.types.Operator):
+    """Switch between the procedural scatter and the edited one"""
+    bl_idname = "qp.instance_edits_toggle"
+    bl_label = "Use Edits"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        t = resolve_target(context.active_object) if module_enabled else None
+        return t is not None and find_modifier(t) is not None
+
+    def execute(self, context):
+        mod = find_modifier(resolve_target(context.active_object))
+        set_modifier_input(mod, "Use Edits", not get_modifier_input(mod, "Use Edits"))
+        return {"FINISHED"}
+
+
+class QP_OT_instance_edits_clear(bpy.types.Operator):
+    """Remove every edit of this scatter (back to fully procedural)"""
+    bl_idname = "qp.instance_edits_clear"
+    bl_label = "Clear All Edits"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        t = resolve_target(context.active_object) if module_enabled else None
+        mod = find_modifier(t) if t else None
+        return context.mode == "OBJECT" and mod is not None and get_modifier_input(mod, "Edits Object") is not None
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event)
+
+    def execute(self, context):
+        mod = find_modifier(resolve_target(context.active_object))
+        write_boxes(get_modifier_input(mod, "Edits Object"), [])
+        return {"FINISHED"}
+
+
+class QP_PT_instance_edits(bpy.types.Panel):
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "QPTools"
+    bl_label = "Instance Edits"
+    bl_idname = "QP_PT_instance_edits"
+    bl_parent_id = "QP_PT_main_panel"
+
+    @classmethod
+    def poll(cls, context):
+        return module_enabled
+
+    def draw(self, context):
+        layout = self.layout
+        ob = context.active_object
+        target = resolve_target(ob)
+        if target is None:
+            layout.label(text="Select a scatter object", icon="INFO")
+            return
+        mod = find_modifier(target)
+        edits = get_modifier_input(mod, "Edits Object") if mod else None
+        col = layout.column(align=True)
+        col.label(text=target.name, icon="OBJECT_DATA")
+        if is_edits_object(ob) and context.mode == "EDIT_MESH":
+            col.label(text="G / R / S the boxes")
+            col.label(text="X: back to procedural")
+            col.operator(QP_OT_instance_edits_finish.bl_idname, icon="CHECKMARK")
+            return
+        col.operator(QP_OT_instance_edits_pick.bl_idname, icon="RESTRICT_SELECT_OFF")
+        if mod is None:
+            return
+        n = len(edits.data.vertices) // 8 if edits else 0
+        col.operator(QP_OT_instance_edits_edit.bl_idname, text=f"Edit Boxes ({n})", icon="EDITMODE_HLT")
+        use = get_modifier_input(mod, "Use Edits")
+        col.operator(QP_OT_instance_edits_toggle.bl_idname, text="Use Edits", depress=bool(use),
+                     icon="HIDE_OFF" if use else "HIDE_ON")
+        col.operator(QP_OT_instance_edits_clear.bl_idname, icon="TRASH")
+        if target.modifiers[-1] != mod:
+            layout.label(text="Instance Edits must be the last modifier", icon="ERROR")
+
+
+# ---------------------------------------------------------------- keep slots right after renames
+
+def _refresh_all_slots():
+    for ob in bpy.data.objects:
+        if is_edits_object(ob) and ob.mode != "EDIT" and ob.library is None:
+            if ob.get("qp_slot_sig") != slot_signature(ob):
+                refresh_slots(ob)
+
+
+def _slot_timer():
+    try:
+        _refresh_all_slots()
+    except Exception as e:   # never let the timer die
+        print(f"Instance Edits: slot refresh failed: {e}")
+    return 1.0
+
+
+@bpy.app.handlers.persistent
+def _on_load(_dummy):
+    _refresh_all_slots()
+
+
+classes = (
+    QP_OT_instance_edits_pick,
+    QP_OT_instance_edits_edit,
+    QP_OT_instance_edits_finish,
+    QP_OT_instance_edits_toggle,
+    QP_OT_instance_edits_clear,
+    QP_PT_instance_edits,
+)
 
 
 def register():
+    from .module_helper import ModuleManager
+    if not ModuleManager.register_module(sys.modules[__name__]):
+        return
     for c in classes:
-        bpy.utils.register_class(c)
+        ModuleManager.safe_register_class(c)
+    if _on_load not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_on_load)
+    if not bpy.app.timers.is_registered(_slot_timer):
+        bpy.app.timers.register(_slot_timer, first_interval=1.0, persistent=True)
 
 
 def unregister():
+    from .module_helper import ModuleManager
+    if not ModuleManager.unregister_module(sys.modules[__name__]):
+        return
+    if bpy.app.timers.is_registered(_slot_timer):
+        bpy.app.timers.unregister(_slot_timer)
+    if _on_load in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_on_load)
     for c in reversed(classes):
-        bpy.utils.unregister_class(c)
+        ModuleManager.safe_unregister_class(c)

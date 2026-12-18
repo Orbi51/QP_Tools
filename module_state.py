@@ -18,6 +18,7 @@ def is_module_enabled(module_name):
             "BevelWeight": "bevel_weight_enabled",
             "FloatingPanel": "floating_panel_enabled",
             "LatticeSetup": "lattice_setup_enabled",
+            "InstanceEdits": "instance_edits_enabled",
             "MaterialList": "materiallist_enabled",
             "CleanUp": "cleanup_enabled",
             "asset_browser_pie": "asset_browser_pie_enabled",

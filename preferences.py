@@ -75,6 +75,7 @@ class QP_OT_toggle_module(Operator):
             "bevel_weight_enabled": "Set bevel weight for selected vertex or edges",
             "floating_panel_enabled": "Create floating viewport windows from the 3D View",
             "lattice_setup_enabled": "Create a lattice around selected objects and add modifiers",
+            "instance_edits_enabled": "Hand-tweak instances of a geometry-nodes scatter without losing the scatter",
             "materiallist_enabled": "Browse and apply materials from a searchable list",
             "cleanup_enabled": "Clean up and organize duplicate materials and node groups",
             "asset_browser_pie_enabled": "Access asset libraries via a pie menu",
@@ -1030,6 +1031,11 @@ class QP_Tools_Preferences(AddonPreferences):
         default=True,
         update=update_module_state
     )
+    instance_edits_enabled: BoolProperty(
+        name="Instance Edits",
+        default=True,
+        update=update_module_state
+    )
     lattice_setup_enabled: BoolProperty(
         name="Lattice Setup",
         default=True,
@@ -1210,6 +1216,7 @@ class QP_Tools_Preferences(AddonPreferences):
             draw_toggle_button(col2, "bevel_weight_enabled", "Bevel Weight")
             draw_toggle_button(col2, "floating_panel_enabled", "Floating Panel")
             draw_toggle_button(col2, "lattice_setup_enabled", "Lattice Setup")
+            draw_toggle_button(col2, "instance_edits_enabled", "Instance Edits")
             draw_toggle_button(col2, "materiallist_enabled", "Material List")
             draw_toggle_button(col2, "cleanup_enabled", "CleanUp")
             draw_toggle_button(col2, "global_controls_enabled", "Global Controls")

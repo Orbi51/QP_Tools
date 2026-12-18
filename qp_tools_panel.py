@@ -289,7 +289,11 @@ class QP_PT_main_panel(Panel):
         if global_controls_module and hasattr(global_controls_module, "module_enabled"):
             globalcontrols_enabled = global_controls_module.module_enabled
 
-        return module_enabled and (materiallist_enabled or quickasset_enabled or globalcontrols_enabled)
+        instance_edits_module = sys.modules.get(f"{__package__}.InstanceEdits")
+        instance_edits_enabled = bool(instance_edits_module and getattr(instance_edits_module, "module_enabled", False))
+
+        return module_enabled and (materiallist_enabled or quickasset_enabled or globalcontrols_enabled
+                                   or instance_edits_enabled)
     
     def draw(self, context):
         layout = self.layout
