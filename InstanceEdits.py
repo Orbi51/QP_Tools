@@ -961,6 +961,7 @@ def enter_box_edit(context, edits):
 
 
 def leave_box_edit(context, edits):
+    restore_orientation(context, edits)
     if context.mode != "OBJECT":
         bpy.ops.object.mode_set(mode="OBJECT")
 
@@ -1296,6 +1297,48 @@ def _overlay_mode_update(self, context):
 
 # ---------------------------------------------------------------- whole-box selection in Edit Mode
 
+ORIENT_NAME = "Instance"
+
+
+def box_axes(verts, E, corner_layer):
+    """World axes (orthonormal 3x3) of a box from its BMVerts: the instance's local axes. Z is kept exact."""
+    by = {v[corner_layer]: v.co for v in verts}
+    if not all(k in by for k in (0, 1, 2, 4)):
+        return None
+    x, _y, z = (E.to_3x3() @ (by[k] - by[0]) for k in (1, 2, 4))
+    if x.length < 1e-9 or z.length < 1e-9 or x.cross(z).length < 1e-9 * x.length * z.length:
+        return None
+    z = z.normalized()
+    x = (x - z * x.dot(z)).normalized()
+    return Matrix((x, z.cross(x), z)).transposed()
+
+
+def use_instance_orientation(context, rot, edits):
+    """Point the scene's transform orientation at the box's axes (custom orientation "Instance")."""
+    slot = context.scene.transform_orientation_slots[0]
+    if slot.type != ORIENT_NAME:
+        prev = slot.type
+        try:
+            slot.type = ORIENT_NAME
+        except TypeError:   # not created yet
+            bpy.ops.transform.create_orientation(name=ORIENT_NAME, use=True, overwrite=True)
+        if slot.type != ORIENT_NAME:
+            return False
+        edits["qp_prev_orientation"] = prev
+    slot.custom_orientation.matrix = rot
+    return True
+
+
+def restore_orientation(context, edits):
+    prev = edits.pop("qp_prev_orientation", None) if edits is not None else None
+    slot = context.scene.transform_orientation_slots[0]
+    if prev and slot.type == ORIENT_NAME:
+        try:
+            slot.type = prev
+        except TypeError:
+            slot.type = "GLOBAL"
+
+
 def _edit_boxes(edits):
     """Boxes of an Edits object in Edit Mode: {id: [BMVert x 8]}."""
     import bmesh
@@ -1512,6 +1555,7 @@ class QP_OT_instance_edits_select(bpy.types.Operator):
             j = self._at_mouse(context, ids, boxes, E, where, dg)
             if j is not None:
                 hit = {j}
+                self.clicked = j
         if event.ctrl:
             for i in hit:
                 for v in boxes[i]:
@@ -1530,6 +1574,11 @@ class QP_OT_instance_edits_select(bpy.types.Operator):
                     v.select = True
         bm.select_flush_mode()
         bmesh.update_edit_mesh(edits.data, loop_triangles=False, destructive=False)
+        j = getattr(self, "clicked", None)
+        if j is not None and context.scene.qp_ie_instance_orientation and all(v.select for v in boxes[j]):
+            rot = box_axes(boxes[j], E, bm.verts.layers.int.get("qp_corner"))
+            if rot is not None:
+                use_instance_orientation(context, rot, edits)
 
     def _at_mouse(self, context, ids, boxes, E, where, dg, radius=30.0):
         """The box under the mouse: the edited instance hit first, else the box or instance nearest the mouse."""
@@ -1726,9 +1775,11 @@ class QP_PT_instance_edits(bpy.types.Panel):
         col.label(text=target.name, icon="OBJECT_DATA")
         if is_edits_object(ob) and context.mode == "EDIT_MESH":
             col.label(text="Click a box or its instance")
+            col.label(text="G Z Z / R X X: its local axes")
             col.label(text="G / R / S the boxes")
             col.label(text="X: back to procedural")
             col.operator(QP_OT_instance_edits_finish.bl_idname, icon="CHECKMARK")
+            layout.prop(context.scene, "qp_ie_instance_orientation")
             self.draw_overlay(layout, context)
             if mod is not None:
                 self.draw_surface(layout, mod)
@@ -1872,6 +1923,9 @@ def register():
     bpy.types.Scene.qp_ie_overlay_budget = bpy.props.IntProperty(
         name="Max Triangles", default=200000, min=1000, max=10000000, update=_overlay_mode_update,
         description="Triangles the overlay may draw in all; heavy assets are simplified to fit")
+    bpy.types.Scene.qp_ie_instance_orientation = bpy.props.BoolProperty(
+        name="Instance Orientation", default=True,
+        description="Clicking a box sets the transform orientation to that instance's local axes (gizmo, G Z Z, R X X)")
     if _on_depsgraph not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph)
     if _ov["handle"] is None:
@@ -1906,7 +1960,7 @@ def unregister():
         _ov["handle"] = None
     for k in ("targets", "meshes", "simple"):
         _ov[k].clear()
-    for p in ("qp_ie_overlay", "qp_ie_overlay_budget"):
+    for p in ("qp_ie_overlay", "qp_ie_overlay_budget", "qp_ie_instance_orientation"):
         if hasattr(bpy.types.Scene, p):
             delattr(bpy.types.Scene, p)
     for c in reversed(classes):
