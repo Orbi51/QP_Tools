@@ -817,7 +817,7 @@ def finish_edits(edits):
             "stray_vertices": total_verts - 8 * len(boxes)}
 
 
-MOVED_FRACTION = 0.5   # a twin farther than half its asset's diagonal from where the edit found it is another instance
+MOVED_FRACTION = 0.5   # a twin farther (sideways) than half its asset's diagonal from where the edit found it is another instance
 
 
 def _asset_of(edits, box):
@@ -842,7 +842,9 @@ def classify_edits(edits, data):
         ri = data["ref_index"][k]
         ref = data["refs"][ri] if 0 <= ri < len(data["refs"]) else None
         asset = _asset_of(edits, b)
-        moved = (data["mats"][k].translation - b["orig"].translation).length
+        # sideways only (the scatter object's XY): an instance that only moved up / down (snapping to a terrain,
+        # a surface offset) is still the same instance; a re-hashed id lands somewhere else
+        moved = (data["mats"][k].translation - b["orig"].translation).xy.length
         if moved > MOVED_FRACTION * _diagonal(b):
             out.append("moved")
         elif asset is not None and ref != asset:
@@ -879,8 +881,19 @@ def resync_edits(target, context, reach=1.0):
     adopted = 0
     by_id = {iid: k for k, iid in enumerate(data["ids"])}
     dg = context.evaluated_depsgraph_get()
-    for n, kind in enumerate(kinds):   # same place, new asset: take the scatter's asset, keep the edited transform
-        if kind != "asset":
+    origins = np.array([tuple(m.translation) for m in data["mats"]], dtype=np.float64).reshape(-1, 3)
+
+    def same_instance(b):
+        """The id's instance moved but is still the closest instance (sideways) to where the edit's instance was:
+        the same instance. A re-hashed id (5.2 Scatter on Surface Seed) lands far."""
+        k = by_id.get(b["id"])
+        if k is None or not len(origins):
+            return False
+        d = ((origins[:, :2] - np.array(tuple(b["orig"].translation.xy))) ** 2).sum(1)
+        return int(np.argmin(d)) == k or d[k] <= d.min() + 1e-12
+
+    for n, kind in enumerate(kinds):   # same instance, new place and / or asset: adopt it, keep the edited transform
+        if not (kind == "asset" or (kind == "moved" and same_instance(boxes[n]))):
             continue
         b, k = boxes[n], by_id[boxes[n]["id"]]
         ri = data["ref_index"][k]
@@ -898,7 +911,6 @@ def resync_edits(target, context, reach=1.0):
         edit_status(target, context, data)
         return adopted, 0
     claimed = {boxes[n]["id"] for n, kind in enumerate(kinds) if kind == "ok"}
-    origins = np.array([tuple(m.translation) for m in data["mats"]], dtype=np.float64).reshape(-1, 3)
     refs = [data["refs"][ri] if 0 <= ri < len(data["refs"]) else None for ri in data["ref_index"]]
     pairs = []   # (distance, box n, instance k) for every candidate within reach
     for n in todo:
