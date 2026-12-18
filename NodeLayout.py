@@ -40,6 +40,9 @@ ALIGN_TOL = 4 * SOCK_DY          # a field link may bend this much so its nodes 
 # (inputs sit under the buttons) and gives it out high (outputs sit under the header), so straight links between
 # clusters would lift every cluster ~100 units, a staircase over the whole tree
 CL_ALIGN_TOL = 8 * SOCK_DY
+COST_V = 2.0                     # layout cost: a vertical run of a link counts this much more than a horizontal one
+COST_H = 15.0                    # layout cost of one unit of height: 15 keeps trees as compact as before (measured)
+IMPROVE_PASSES = 4               # rounds of cluster moves tried by _improve
 _SCALE = [1.0]                   # node.dimensions / view units (the UI scale), set per tree by _measure_scale
 _SPLIT = [True]                  # split Group Inputs (layout_clusters' split_inputs), read by _layout_block
 
@@ -643,28 +646,116 @@ def _sweep(cols, ins, outs, hs, gap, rows=None, main=(), pin=None, pull=(), tol=
     return {k: y - y0 for k, y in top.items()}
 
 
-def _align_blocks(tree, blocks, cid, ccol, by_col, gap, main):
-    """Tops of the cluster blocks: like _align_rows one level up, over the links between neighbouring cluster
-    columns and the other links drawn directly (links that skip columns run on lanes, at no fixed height, except the
-    ones _arrange can't reroute). The main chain follows itself first, so a side branch can't pull it off its row."""
-    ins, outs = {i: [] for i in ccol}, {i: [] for i in ccol}
+def _cluster_links(tree, blocks, cid):
+    """The links between clusters, measured once: [(cluster a, cluster b, socket a below a's block top, socket b
+    below b's block top, flow, drawn directly (can't take a lane), socket a's x in its block, socket b's x)]."""
+    out = []
     for l in tree.links:
         a, b_ = l.from_node.name, l.to_node.name
-        if a not in cid or b_ not in cid or l.is_muted or ccol[cid[b_]] <= ccol[cid[a]]:
-            continue
-        direct = tree.nodes[a].bl_idname == 'NodeGroupInput' or l.from_socket.bl_idname in NO_REROUTE
-        if ccol[cid[b_]] - ccol[cid[a]] > 1 and not direct:
+        if a not in cid or b_ not in cid or l.is_muted or cid[a] == cid[b_]:
             continue
         i, j = cid[a], cid[b_]
         if a not in blocks[i][0] or b_ not in blocks[j][0]:
             continue
-        sa = blocks[i][0][a][1] - _out_y(tree.nodes[a], l.from_socket.identifier)
-        sb = blocks[j][0][b_][1] - _in_y(tree.nodes[b_], l.to_socket.identifier)
-        flow = l.from_socket.type in FLOW_TYPES
+        na = tree.nodes[a]
+        (ax, ay), (bx, by) = blocks[i][0][a], blocks[j][0][b_]
+        out.append((i, j, ay - _out_y(na, l.from_socket.identifier), by - _in_y(tree.nodes[b_], l.to_socket.identifier),
+                    l.from_socket.type in FLOW_TYPES,
+                    na.bl_idname == 'NodeGroupInput' or l.from_socket.bl_idname in NO_REROUTE,
+                    ax + (0.0 if na.bl_idname == 'NodeReroute' else _w(na)), bx))
+    return out
+
+
+def _align_blocks(xl, blocks, ccol, by_col, gap, main):
+    """Tops of the cluster blocks: like _align_rows one level up, over the links between neighbouring cluster
+    columns and the other links drawn directly (links that skip columns run on lanes, at no fixed height, except the
+    ones _arrange can't reroute). The main chain follows itself first, so a side branch can't pull it off its row.
+    by_col: {column: [clusters, top to bottom]}."""
+    ins, outs = {i: [] for i in ccol}, {i: [] for i in ccol}
+    for i, j, sa, sb, flow, direct, _, _ in xl:
+        if ccol[j] <= ccol[i] or (ccol[j] - ccol[i] > 1 and not direct):
+            continue
         ins[j].append((i, sb - sa, flow))
         outs[i].append((j, sb - sa, flow))
-    return _sweep([by_col[c] for c in sorted(by_col)], ins, outs, {i: blocks[i][2] for i in ccol}, gap, main=main,
-                  tol=CL_ALIGN_TOL, level=True)
+    return _sweep([list(by_col[c]) for c in sorted(by_col)], ins, outs, {i: blocks[i][2] for i in ccol}, gap,
+                  main=main, tol=CL_ALIGN_TOL, level=True)
+
+
+def _columns(by_col, blocks, gap_x):
+    """Compact column per cluster (empty columns dropped), column x and width, for {column: [clusters]}."""
+    cc, colx, colw, x = {}, [], [], 0.0
+    for n, c in enumerate(c for c in sorted(by_col) if by_col[c]):
+        w = max(blocks[i][1] for i in by_col[c])
+        for i in by_col[c]:
+            cc[i] = n
+        colx.append(x)
+        colw.append(w)
+        x += w + gap_x
+    return cc, colx, colw
+
+
+def _layout_cost(xl, blocks, cc, colx, colw, top, main, ftop):
+    """What a cluster arrangement costs: the length of every link between clusters, socket to socket, a link that
+    skips columns going up over the crossed clusters on its lane, vertical runs counted COST_V times (bends are
+    harder to follow than straight runs), plus COST_H per unit of height. ftop: frame top above a block's top."""
+    ctop = {}
+    for i, c in cc.items():
+        ctop[c] = max(ctop.get(c, -1e9), top[i] + ftop)
+    total = 0.0
+    for i, j, sa, sb, _, direct, axl, bxl in xl:
+        ci, cj = cc[i], cc[j]
+        ax = colx[ci] + (colw[ci] - blocks[i][1]) * 0.5 * (i not in main) + axl
+        bx = colx[cj] + (colw[cj] - blocks[j][1]) * 0.5 * (j not in main) + bxl
+        ay, by = top[i] + sa, top[j] + sb
+        if cj - ci > 1 and not direct:
+            ly = max(ctop[c] for c in range(ci + 1, cj)) + LANE_GAP
+            total += abs(bx - ax) + COST_V * (abs(ly - ay) + abs(ly - by))
+        else:
+            total += abs(bx - ax) + COST_V * abs(by - ay)
+    return total + COST_H * max(blocks[i][2] - top[i] for i in top)
+
+
+def _improve(xl, blocks, ccol, by_col, cp, cs, main, gap_x, gap_y, ftop):
+    """Move side clusters while that lowers _layout_cost: to any column between their last feeder and first
+    consumer, at the top or the bottom of it (above or under the main cluster there). Every
+    move is tried, the best one kept, until no move helps. Changes ccol and by_col in place."""
+    def cost(bc):
+        cc, colx, colw = _columns(bc, blocks, gap_x)
+        top = _align_blocks(xl, blocks, cc, {cc[ids[0]]: ids for ids in bc.values() if ids}, gap_y, main)
+        return _layout_cost(xl, blocks, cc, colx, colw, top, main, ftop)
+
+    def moved(i, c2, at_top):
+        bc = {c: [k for k in ids if k != i] for c, ids in by_col.items()}
+        bc.setdefault(c2, [])
+        bc[c2] = [i] + bc[c2] if at_top else bc[c2] + [i]
+        return bc
+    best = cost(by_col)
+    last = max(ccol.values(), default=0)
+    for _ in range(IMPROVE_PASSES):
+        improved = False
+        for i in sorted(ccol, key=lambda i: (ccol[i], i)):
+            if i in main:
+                continue
+            lo = 1 + max((ccol[p] for p in cp[i]), default=-1)
+            hi = min((ccol[s] for s in cs[i]), default=last + 1) - 1
+            tries = []
+            for c2 in range(lo, hi + 1):
+                tries += [(c2, True), (c2, False)]
+            pick = None
+            for c2, at_top in tries:
+                bc = moved(i, c2, at_top)
+                if bc == by_col:
+                    continue
+                v = cost(bc)
+                if v < best - 1.0:
+                    best, pick = v, (c2, bc)
+            if pick:
+                ccol[i] = pick[0]
+                by_col.clear()
+                by_col.update(pick[1])
+                improved = True
+        if not improved:
+            break
 
 
 def _layout_block(tree, ms, preds, succs, reroutes=True):
@@ -1182,20 +1273,17 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
             if not flow_p:
                 break
             cur = max(flow_p, key=lambda p: (depth.get(p, 0), ccol[p]))
-    ncol = max(ccol.values(), default=0) + 1
-    colw = [0.0] * ncol
-    for i, bl in enumerate(blocks):
-        colw[ccol[i]] = max(colw[ccol[i]], bl[1])
-    colx, x = [], 0.0
-    for c in range(ncol):
-        colx.append(x)
-        x += colw[c] + gap_x
     by_col = {}
     for i in range(len(clusters)):
         by_col.setdefault(ccol[i], []).append(i)
     for ids in by_col.values():
         ids.sort(key=lambda i: (i not in main, first[i]))
-    top = _align_blocks(tree, blocks, cid, ccol, by_col, gap_y, main)
+    xl = _cluster_links(tree, blocks, cid)
+    _improve(xl, blocks, ccol, by_col, cp, cs, main, gap_x, gap_y, FRAME_TOP if frames else 0.0)
+    ccol, colx, colw = _columns(by_col, blocks, gap_x)
+    by_col = {ccol[ids[0]]: ids for ids in by_col.values() if ids}
+    ncol, x = len(colx), (colx[-1] + colw[-1] + gap_x if colx else 0.0)
+    top = _align_blocks(xl, blocks, ccol, by_col, gap_y, main)
     loc, specs, H = {}, [], 0.0
     for c, ids in by_col.items():
         for i in ids:
@@ -1223,11 +1311,10 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
     for (a, sid), ls in by_src.items():
         lo, hi = ccol[cid[a]] + 1, max(ccol[cid[l.to_node.name]] for l in ls)
         jobs.append((hi - lo, lo, a, sid, ls))
-    ctop = [0.0] * ncol                                    # top of each column: its first cluster's frame
+    ctop = [0.0] * ncol                                    # top of each column: its highest cluster's frame
     for c, ids in by_col.items():
-        ctop[c] = top[ids[0]]
-        if frames and len(clusters[ids[0]][1]) > 1:
-            ctop[c] += FRAME_TOP + SUB_FRAME_TOP * _depth(blocks[ids[0]][3])
+        ctop[c] = max(top[i] + (FRAME_TOP + SUB_FRAME_TOP * _depth(blocks[i][3])
+                                if frames and len(clusters[i][1]) > 1 else 0.0) for i in ids)
     used = {}                                              # gap -> heights of the lanes through it
     ys = set()
     for _, lo, a, sid, ls in sorted(jobs, key=lambda j: (j[0], j[1], j[2], j[3])):
