@@ -1,7 +1,7 @@
 {
     "addon": {
-        "version": "2.5.8",
-        "changelog": "- Cluster Layout: less staircasing; nodes next to each other line up when a value link only needs a small bend\n- Cluster Layout: nodes no longer sink far below the main line\n- Cluster Layout: a Group Input feeding several columns inside a cluster is split into one per column (showing only the sockets it uses), removing most long reroute chains",
-        "download_url": "https://github.com/Orbi51/QP_Tools/releases/download/v2.5.8/QP_Tools_V2.5.8.zip"
+        "version": "2.6.0",
+        "changelog": "- New module: Instance Edits (QPTools > Instance Edits). Hand-tweak individual instances of any geometry-nodes scatter that gives its instances an id (DrawScatter, DrawArray in array mode, 5.2 Scatter on Surface, Distribute Points on Faces) without losing the scatter\n- Edit Instances: click / Shift / Ctrl / drag to pick instances, then move, rotate and scale their boxes in Edit Mode; Finish keeps only what you changed\n- Use Edits switches between the procedural and the edited scatter at any time\n- Follow Surface: edited instances stay snapped to the scatter's surface (auto-detected from DrawScatter / DrawArray / Scatter on Surface), optionally aligned to it, keeping your own tilt\n- Status check and Re-sync: shows edits whose instance is gone, moved or now uses another asset; Re-sync re-attaches them or takes the scatter's new asset, without moving your edits\n- Note: DrawArray needs the updated DA_Draw Array_V06 (with instance ids) from the DrawScatter library",
+        "download_url": "https://github.com/Orbi51/QP_Tools/releases/download/v2.6.0/QP_Tools_V2.6.0.zip"
     }
 }
