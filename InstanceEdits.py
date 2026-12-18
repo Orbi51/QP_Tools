@@ -12,7 +12,7 @@ import bpy
 from mathutils import Matrix, Vector
 
 GROUP_NAME = ".QP_Instance Edits V01"
-GROUP_VERSION = 3   # 2: Follow Surface; 3: follow the procedural instance the scatter makes now (offset, rotation)
+GROUP_VERSION = 4   # 2: Follow Surface; 3: follow the procedural instance the scatter makes now; 4: rebuilt edits keep their id
 RAY_LENGTH = 1000.0
 MOD_NAME = "QP Instance Edits"
 ID_SPLIT = 65536          # id -> (floor(id / 65536), id mod 65536): both exact in a float, a 32-bit id is not
@@ -26,6 +26,7 @@ BOX_EDGES = ((0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0,
 
 module_enabled = True
 _is_registered = False
+_keymaps = []
 
 
 def split_id(i):
@@ -408,9 +409,13 @@ def build_node_group():
     ptm.inputs["Name"].default_value = "qp_edited"
     g.feed(ptm.inputs["Geometry"], pt.outputs[0])
     g.feed(g.sock(ptm, "Value"), True)
+    pid = g.node("GeometryNodeStoreNamedAttribute", 1450, 500, data_type="INT", domain="INSTANCE")
+    pid.inputs["Name"].default_value = "id"   # rebuilt edits keep their instance's id (overlay, picking, later nodes)
+    g.feed(pid.inputs["Geometry"], ptm.outputs[0])
+    g.feed(g.sock(pid, "Value"), g.imath("ADD", g.imath("MULTIPLY", hi, ID_SPLIT, 1300, 350), lo, 1450, 350))
 
     join = g.node("GeometryNodeJoinGeometry", 2050, 200)
-    g.feed(join.inputs[0], ptm.outputs[0])
+    g.feed(join.inputs[0], pid.outputs[0])
     g.feed(join.inputs[0], twm.outputs[0])
     sw = g.node("GeometryNodeSwitch", 2200, 0, input_type="GEOMETRY")
     g.feed(sw.inputs["Switch"], g.sock(gi, "Use Edits", True))
@@ -1036,6 +1041,274 @@ class _PickData:
         return self.index[j] if dist[j] <= radius * radius else None
 
 
+# ---------------------------------------------------------------- shape overlay
+# Edited instances are drawn as a tinted copy of their real asset, where the scatter really puts them (Follow Surface
+# included). Pure viewport drawing: nothing renders, nothing is added to the scene. Kept light by a TOTAL triangle
+# budget shared by all drawn instances; assets above their share are simplified (vertex clustering).
+
+OVERLAY_COLOR = (1.0, 0.55, 0.1)
+OVERLAY_LIGHT = (0.3, 0.4, 0.866)
+OVERLAY_MIN_TRIS = 64   # a shape simplified below this no longer reads as itself: draw its bounds instead
+_ov = {"handle": None, "targets": {}, "meshes": {}, "simple": {}}
+
+
+def _mesh_arrays(me, mw):
+    import numpy as np
+    co = np.zeros(len(me.vertices) * 3, np.float32)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    if mw is not None:
+        m = np.array(mw, np.float32)
+        co = co @ m[:3, :3].T + m[:3, 3]
+    lt = me.loop_triangles
+    tris = np.zeros(len(lt) * 3, np.int32)
+    lt.foreach_get("vertices", tris)
+    return co, tris.reshape(-1, 3)
+
+
+def _shape_key(target, k, ref, depsgraph):
+    """Key of the overlay shape for an instance reference, extracting its triangles the first time."""
+    import numpy as np
+    meshes = _ov["meshes"]
+    parts = []
+    if isinstance(ref, bpy.types.Object):
+        key = ("OB", ref.original.name_full)
+        if key not in meshes:
+            parts = [(ref.evaluated_get(depsgraph), None)]
+    elif isinstance(ref, bpy.types.Collection):
+        key = ("CO", ref.original.name_full)
+        if key not in meshes:
+            off = Matrix.Translation(-Vector(ref.instance_offset))
+            for ob in ref.original.all_objects:
+                ev = ob.evaluated_get(depsgraph)
+                parts.append((ev, off @ ev.matrix_world))
+    elif ref is not None and getattr(ref, "mesh", None) is not None:
+        co, tris = _mesh_arrays(ref.mesh, None)   # a geometry (DrawArray): key on its content
+        key = ("GS", hash(co.tobytes()), len(tris))
+        if key not in meshes:
+            meshes[key] = {"co": co, "tris": tris} if len(tris) else None
+        return key
+    else:
+        return None
+    if key in meshes:
+        return key
+    cos, triss, n = [], [], 0
+    for ob, mw in parts:
+        if ob.type not in {"MESH", "CURVE", "SURFACE", "FONT", "META"}:
+            continue
+        try:
+            me = ob.to_mesh()
+        except RuntimeError:
+            continue
+        if me is not None:
+            co, tris = _mesh_arrays(me, mw)
+            cos.append(co)
+            triss.append(tris + n)
+            n += len(co)
+        ob.to_mesh_clear()
+    meshes[key] = {"co": np.concatenate(cos), "tris": np.concatenate(triss)} if n and sum(map(len, triss)) else None
+    return key
+
+
+def _simplify(co, tris, max_tris):
+    """Vertex clustering: merge vertices on a grid until at most max_tris triangles remain."""
+    import numpy as np
+    if len(tris) <= max_tris:
+        return co, tris
+    lo = co.min(0)
+    ext = np.maximum(co.max(0) - lo, 1e-9)
+    r = max(2, int((max_tris / 2) ** 0.5))
+    while True:
+        c = np.minimum(((co - lo) / ext * r).astype(np.int64), r - 1)
+        _u, inv = np.unique((c[:, 0] * r + c[:, 1]) * r + c[:, 2], return_inverse=True)
+        inv = inv.ravel()
+        cnt = np.bincount(inv).astype(np.float64)
+        nco = np.stack([np.bincount(inv, co[:, i]) for i in range(3)], 1) / cnt[:, None]
+        t = inv[tris]
+        t = t[(t[:, 0] != t[:, 1]) & (t[:, 1] != t[:, 2]) & (t[:, 0] != t[:, 2])]
+        _s, first = np.unique(np.sort(t, 1), axis=0, return_index=True)
+        t = t[np.sort(first)]
+        if len(t) <= max_tris or r <= 2:
+            return nco.astype(np.float32), t.astype(np.int32)
+        r = max(2, int(r * 0.75))
+
+
+def read_edited(target, depsgraph):
+    """Edited instances in the target's output: ids, matrices (target space, (n, 4, 4)), reference index, shape keys."""
+    import numpy as np
+    out = {"ids": np.zeros(0, np.int64), "mats": np.zeros((0, 4, 4), np.float32), "ref": np.zeros(0, np.int32), "keys": {}}
+    gs = bpy.types.GeometrySet.from_evaluated_object(target.evaluated_get(depsgraph))
+    pc = gs.instances_pointcloud()
+    if pc is None or "qp_edited" not in pc.attributes:
+        return out
+    a = pc.attributes
+    n = len(pc.points)
+    ed = np.zeros(n, bool)
+    a["qp_edited"].data.foreach_get("value", ed)
+    sel = ed.nonzero()[0]
+    m = np.zeros(n * 16, np.float32)
+    a["instance_transform"].data.foreach_get("value", m)   # column by column
+    ids = np.zeros(n, np.int32)
+    if "id" in a:
+        a["id"].data.foreach_get("value", ids)
+    ri = np.zeros(n, np.int32)
+    a[".reference_index"].data.foreach_get("value", ri)
+    refs = gs.instance_references()
+    out.update(ids=ids[sel].astype(np.int64), mats=m.reshape(n, 4, 4).transpose(0, 2, 1)[sel], ref=ri[sel])
+    for k in np.unique(out["ref"]).tolist():
+        out["keys"][k] = _shape_key(target, k, refs[k] if 0 <= k < len(refs) else None, depsgraph)
+    return out
+
+
+def _overlay_refresh(scene, depsgraph, force=False):
+    if getattr(scene, "qp_ie_overlay", "OFF") == "OFF" and not force:
+        return
+    changed = {u.id.original.name_full for u in depsgraph.updates
+               if isinstance(u.id, bpy.types.Object) and u.is_updated_geometry}
+    meshes = _ov["meshes"]
+    for key in list(meshes):
+        if key[0] == "OB" and key[1] in changed:
+            del meshes[key]
+        elif key[0] == "CO":
+            coll = bpy.data.collections.get(key[1])
+            if coll is None or any(o.name_full in changed for o in coll.all_objects):
+                del meshes[key]
+    _ov["simple"] = {k: v for k, v in _ov["simple"].items() if k[0] in meshes}
+    if len(meshes) > 256:   # GS shapes of an edited DrawArray pile up: start over
+        meshes.clear()
+        _ov["simple"].clear()
+        force = True
+    targets = _ov["targets"]
+    for ob in scene.objects:
+        if ob.type not in {"MESH", "CURVE", "POINTCLOUD", "CURVES"} or find_modifier(ob) is None:
+            continue
+        if force or ob.name_full not in targets or ob.name_full in changed:
+            try:
+                targets[ob.name_full] = read_edited(ob, depsgraph)
+            except Exception as e:   # never break the depsgraph handler
+                print(f"Instance Edits overlay: {ob.name}: {e}")
+
+
+@bpy.app.handlers.persistent
+def _on_depsgraph(scene, depsgraph):
+    _overlay_refresh(scene, depsgraph)
+
+
+def _visible_targets(context):
+    seen = []
+    obs = list(context.selected_objects)
+    if context.active_object is not None:
+        obs.append(context.active_object)
+    for ob in obs:
+        t = resolve_target(ob)
+        if t is not None and t not in seen:
+            seen.append(t)
+    return seen
+
+
+def _overlay_batches(target, e, mode, budget):
+    import numpy as np
+    import gpu
+    from gpu_extras.batch import batch_for_shader
+    W = np.array(target.matrix_world, np.float32)
+    n = len(e["mats"])
+    cap = max(12, min(20000, budget // max(n, 1)))
+    cap = 1 << (cap.bit_length() - 1)   # few distinct simplifications per asset
+    L = np.array(OVERLAY_LIGHT, np.float32)
+    tri_pos, tri_col, lines = [], [], []
+    for k, key in e["keys"].items():
+        mats = W @ e["mats"][e["ref"] == k]
+        shape = _ov["meshes"].get(key) if key else None
+        if mode == "SHAPES" and shape is not None and (len(shape["tris"]) <= cap or cap >= OVERLAY_MIN_TRIS):
+            sk = (key, cap)
+            if sk not in _ov["simple"]:
+                _ov["simple"][sk] = _simplify(shape["co"], shape["tris"], cap)
+            co, tris = _ov["simple"][sk]
+            ctr = (co.min(0) + co.max(0)) / 2
+            soup = (ctr + (co - ctr) * 1.02)[tris].reshape(-1, 3)   # a hair larger than the asset: no z-fighting
+            w = np.einsum("nij,vj->nvi", mats[:, :3, :3], soup) + mats[:, None, :3, 3]
+            t = w.reshape(len(mats), -1, 3, 3)
+            nrm = np.cross(t[:, :, 1] - t[:, :, 0], t[:, :, 2] - t[:, :, 0])
+            nrm /= np.maximum(np.linalg.norm(nrm, axis=-1, keepdims=True), 1e-12)
+            shade = np.repeat((0.45 + 0.55 * np.abs(nrm @ L)).reshape(-1), 3)
+            tri_pos.append(w.reshape(-1, 3))
+            tri_col.append(np.c_[np.outer(shade, OVERLAY_COLOR), np.full(len(shade), 0.45)])
+        else:
+            if shape is not None:
+                lo, hi = shape["co"].min(0), shape["co"].max(0)
+            else:
+                lo, hi = np.full(3, -0.5, np.float32), np.full(3, 0.5, np.float32)
+            corners = np.array([[(lo, hi)[k_ >> b & 1][b] for b in range(3)] for k_ in range(8)], np.float32)
+            w = np.einsum("nij,vj->nvi", mats[:, :3, :3], corners) + mats[:, None, :3, 3]
+            ed = np.array(BOX_EDGES).reshape(-1)
+            lines.append(w[:, ed].reshape(-1, 3))
+    out = {}
+    if tri_pos:
+        sh = gpu.shader.from_builtin("SMOOTH_COLOR")
+        out["tris"] = (sh, batch_for_shader(sh, "TRIS", {"pos": np.concatenate(tri_pos).astype(np.float32),
+                                                          "color": np.concatenate(tri_col).astype(np.float32)}))
+    if lines:
+        sh = gpu.shader.from_builtin("UNIFORM_COLOR")
+        out["lines"] = (sh, batch_for_shader(sh, "LINES", {"pos": np.concatenate(lines).astype(np.float32)}))
+    return out
+
+
+def _draw_overlay():
+    import gpu
+    context = bpy.context
+    scene = context.scene
+    mode = getattr(scene, "qp_ie_overlay", "OFF")
+    space = context.space_data
+    if mode == "OFF" or not module_enabled or space is None or not space.overlay.show_overlays:
+        return
+    for target in _visible_targets(context):
+        e = _ov["targets"].get(target.name_full)
+        if not e or not len(e["mats"]):
+            continue
+        bkey = (id(e), mode, scene.qp_ie_overlay_budget, tuple(map(tuple, target.matrix_world)))
+        if e.get("bkey") != bkey:
+            e["batches"] = _overlay_batches(target, e, mode, scene.qp_ie_overlay_budget)
+            e["bkey"] = bkey
+        gpu.state.blend_set("ALPHA")
+        gpu.state.depth_test_set("LESS_EQUAL")
+        gpu.state.depth_mask_set(False)
+        if "tris" in e["batches"]:
+            sh, b = e["batches"]["tris"]
+            b.draw(sh)
+        if "lines" in e["batches"]:
+            sh, b = e["batches"]["lines"]
+            gpu.state.line_width_set(2.0)
+            sh.uniform_float("color", (*OVERLAY_COLOR, 0.9))
+            b.draw(sh)
+            gpu.state.line_width_set(1.0)
+        gpu.state.depth_mask_set(True)
+        gpu.state.depth_test_set("NONE")
+        gpu.state.blend_set("NONE")
+
+
+def _overlay_mode_update(self, context):
+    _overlay_refresh(context.scene, context.evaluated_depsgraph_get(), force=True)
+    for win in context.window_manager.windows:
+        for area in win.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+
+
+# ---------------------------------------------------------------- whole-box selection in Edit Mode
+
+def _edit_boxes(edits):
+    """Boxes of an Edits object in Edit Mode: {id: [BMVert x 8]}."""
+    import bmesh
+    bm = bmesh.from_edit_mesh(edits.data)
+    lh, ll = bm.verts.layers.int.get("qp_id_hi"), bm.verts.layers.int.get("qp_id_lo")
+    boxes = {}
+    if lh is None or ll is None:
+        return bm, boxes
+    for v in bm.verts:
+        boxes.setdefault(v[lh] * ID_SPLIT + v[ll], []).append(v)
+    return bm, boxes
+
+
 # ---------------------------------------------------------------- operators
 
 
@@ -1166,6 +1439,127 @@ def _draw_pick_2d(op, context):
     batch.draw(shader)
 
 
+class QP_OT_instance_edits_select(bpy.types.Operator):
+    """Select whole edit boxes: click a box or its instance, drag a rectangle (Shift add, Ctrl remove)"""
+    bl_idname = "qp.instance_edits_select"
+    bl_label = "Select Edit Boxes"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return (module_enabled and context.mode == "EDIT_MESH" and is_edits_object(context.active_object)
+                and context.area is not None and context.area.type == "VIEW_3D"
+                and context.region is not None and context.region.type == "WINDOW")
+
+    def invoke(self, context, event):
+        self.button = event.type
+        self.press = (event.mouse_region_x, event.mouse_region_y)
+        self.drag = None
+        self.selected = ()
+        self._h2d = bpy.types.SpaceView3D.draw_handler_add(_draw_pick_2d, (self, context), "WINDOW", "POST_PIXEL")
+        context.window_manager.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        if event.type == "MOUSEMOVE":
+            x, y = event.mouse_region_x, event.mouse_region_y
+            if self.drag or abs(x - self.press[0]) + abs(y - self.press[1]) > 4:
+                self.drag = (x, y)
+                context.area.tag_redraw()
+            return {"RUNNING_MODAL"}
+        if event.type == "ESC":
+            self._end(context)
+            return {"CANCELLED"}
+        if event.type == self.button and event.value == "RELEASE":
+            self._end(context)
+            self._apply(context, event)
+            return {"FINISHED"}
+        return {"RUNNING_MODAL"}
+
+    def _end(self, context):
+        bpy.types.SpaceView3D.draw_handler_remove(self._h2d, "WINDOW")
+        context.area.tag_redraw()
+
+    def _apply(self, context, event):
+        import bmesh
+        import numpy as np
+        edits = context.active_object
+        bm, boxes = _edit_boxes(edits)
+        if not boxes:
+            return
+        ids = list(boxes)
+        E = edits.matrix_world
+        centres = np.array([tuple(E @ (sum((v.co for v in boxes[i]), Vector()) / len(boxes[i]))) for i in ids])
+        target = target_of(edits)
+        dg = context.evaluated_depsgraph_get()
+        inst = read_edited(target, dg) if target is not None else None
+        where = {}   # id -> instance world origin (the instance may sit away from its box: Follow Surface)
+        if inst is not None and len(inst["ids"]):
+            W = np.array(target.matrix_world)
+            for iid, m in zip(inst["ids"].tolist(), inst["mats"]):
+                where[iid] = (W @ m)[:3, 3]
+        if self.drag:
+            x0, y0 = self.press
+            x1, y1 = self.drag
+            pts = np.array([where.get(i, c) for i, c in zip(ids, centres)])
+            hit = set()
+            for p in (centres, pts):
+                xy, vis = _project(context, p)
+                m = vis & (xy[:, 0] >= min(x0, x1)) & (xy[:, 0] <= max(x0, x1)) & (xy[:, 1] >= min(y0, y1)) & (xy[:, 1] <= max(y0, y1))
+                hit |= {ids[j] for j in m.nonzero()[0]}
+        else:
+            hit = set()
+            j = self._at_mouse(context, ids, boxes, E, where, dg)
+            if j is not None:
+                hit = {j}
+        if event.ctrl:
+            for i in hit:
+                for v in boxes[i]:
+                    v.select = False
+        elif event.shift and not self.drag and hit:
+            i = next(iter(hit))
+            on = not all(v.select for v in boxes[i])
+            for v in boxes[i]:
+                v.select = on
+        else:
+            if not event.shift:
+                for v in bm.verts:
+                    v.select = False
+            for i in hit:
+                for v in boxes[i]:
+                    v.select = True
+        bm.select_flush_mode()
+        bmesh.update_edit_mesh(edits.data, loop_triangles=False, destructive=False)
+
+    def _at_mouse(self, context, ids, boxes, E, where, dg, radius=30.0):
+        """The box under the mouse: the edited instance hit first, else the box or instance nearest the mouse."""
+        import numpy as np
+        from bpy_extras import view3d_utils
+        region, rv3d = context.region, context.region_data
+        x, y = self.press
+        o = view3d_utils.region_2d_to_origin_3d(region, rv3d, (x, y))
+        d = view3d_utils.region_2d_to_vector_3d(region, rv3d, (x, y))
+        hit, _loc, _n, _f, _ob, mat = context.scene.ray_cast(dg, o, d)
+        if hit and where:
+            t = np.array(mat.translation)
+            best = min(where, key=lambda i: ((where[i] - t) ** 2).sum())
+            if ((where[best] - t) ** 2).sum() < 1e-6 and best in boxes:
+                return best
+        best, dist = None, None   # a box drawn under the mouse, or an instance near it: the instance nearest the mouse
+        for i in ids:
+            corners = np.array([tuple(E @ v.co) for v in boxes[i]])
+            xy, vis = _project(context, corners)
+            cxy, cvis = _project(context, np.array([where.get(i, corners.mean(0))]))
+            dd = ((cxy[0] - (x, y)) ** 2).sum() if cvis[0] else np.inf
+            under = False
+            if vis.any():
+                lo, hi = xy[vis].min(0), xy[vis].max(0)
+                under = lo[0] - 4 <= x <= hi[0] + 4 and lo[1] - 4 <= y <= hi[1] + 4
+            if (under or dd <= radius * radius) and (dist is None or dd < dist):
+                best, dist = i, dd
+        return best
+
+
 class QP_OT_instance_edits_edit(bpy.types.Operator):
     """Edit the existing instance edits (their boxes) in Edit Mode"""
     bl_idname = "qp.instance_edits_edit"
@@ -1201,6 +1595,8 @@ class QP_OT_instance_edits_finish(bpy.types.Operator):
         r = finish_edits(edits)
         target = target_of(edits)
         edits.select_set(False)
+        if context.scene.qp_ie_overlay != "OFF":
+            edits.hide_set(True)   # the overlay shows the edits; Edit Boxes brings the boxes back
         if target is not None:
             target.select_set(True)
             context.view_layer.objects.active = target
@@ -1329,9 +1725,11 @@ class QP_PT_instance_edits(bpy.types.Panel):
         col = layout.column(align=True)
         col.label(text=target.name, icon="OBJECT_DATA")
         if is_edits_object(ob) and context.mode == "EDIT_MESH":
+            col.label(text="Click a box or its instance")
             col.label(text="G / R / S the boxes")
             col.label(text="X: back to procedural")
             col.operator(QP_OT_instance_edits_finish.bl_idname, icon="CHECKMARK")
+            self.draw_overlay(layout, context)
             if mod is not None:
                 self.draw_surface(layout, mod)
             return
@@ -1344,6 +1742,7 @@ class QP_PT_instance_edits(bpy.types.Panel):
         col.operator(QP_OT_instance_edits_toggle.bl_idname, text="Use Edits", depress=bool(use),
                      icon="HIDE_OFF" if use else "HIDE_ON")
         col.operator(QP_OT_instance_edits_clear.bl_idname, icon="TRASH")
+        self.draw_overlay(layout, context)
         st = edits.get("qp_status") if edits else None
         box = layout.box()
         row = box.row(align=True)
@@ -1365,6 +1764,13 @@ class QP_PT_instance_edits(bpy.types.Panel):
         if target.modifiers[-1] != mod:
             layout.label(text="Instance Edits must be the last modifier", icon="ERROR")
 
+
+    @staticmethod
+    def draw_overlay(layout, context):
+        row = layout.row(align=True)
+        row.prop(context.scene, "qp_ie_overlay", expand=True)
+        if context.scene.qp_ie_overlay == "SHAPES":
+            layout.prop(context.scene, "qp_ie_overlay_budget")
 
     @staticmethod
     def draw_surface(layout, mod):
@@ -1428,10 +1834,16 @@ def _slot_timer():
 def _on_load(_dummy):
     upgrade_node_group()
     _refresh_all_slots()
+    _ov["targets"].clear()
+    _ov["meshes"].clear()
+    _ov["simple"].clear()
+    if bpy.context.scene is not None:
+        _overlay_refresh(bpy.context.scene, bpy.context.evaluated_depsgraph_get(), force=True)
 
 
 classes = (
     QP_OT_instance_edits_pick,
+    QP_OT_instance_edits_select,
     QP_OT_instance_edits_edit,
     QP_OT_instance_edits_finish,
     QP_OT_instance_edits_toggle,
@@ -1452,6 +1864,25 @@ def register():
         bpy.app.handlers.load_post.append(_on_load)
     if not bpy.app.timers.is_registered(_slot_timer):
         bpy.app.timers.register(_slot_timer, first_interval=1.0, persistent=True)
+    bpy.types.Scene.qp_ie_overlay = bpy.props.EnumProperty(
+        name="Show Edits", default="SHAPES", update=_overlay_mode_update,
+        items=(("SHAPES", "Shapes", "Draw edited instances as a tinted copy of their asset"),
+               ("BOUNDS", "Bounds", "Draw edited instances as boxes (lightest)"),
+               ("OFF", "Off", "No overlay")))
+    bpy.types.Scene.qp_ie_overlay_budget = bpy.props.IntProperty(
+        name="Max Triangles", default=200000, min=1000, max=10000000, update=_overlay_mode_update,
+        description="Triangles the overlay may draw in all; heavy assets are simplified to fit")
+    if _on_depsgraph not in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph)
+    if _ov["handle"] is None:
+        _ov["handle"] = bpy.types.SpaceView3D.draw_handler_add(_draw_overlay, (), "WINDOW", "POST_VIEW")
+    kc = bpy.context.window_manager.keyconfigs.addon
+    if kc is not None:
+        prefs = getattr(bpy.context.window_manager.keyconfigs.active, "preferences", None)
+        button = "RIGHTMOUSE" if getattr(prefs, "select_mouse", "LEFT") == "RIGHT" else "LEFTMOUSE"
+        km = kc.keymaps.new(name="Mesh", space_type="EMPTY")
+        for mods in ({}, {"shift": True}, {"ctrl": True}):
+            _keymaps.append((km, km.keymap_items.new(QP_OT_instance_edits_select.bl_idname, button, "PRESS", **mods)))
 
 
 def unregister():
@@ -1462,5 +1893,21 @@ def unregister():
         bpy.app.timers.unregister(_slot_timer)
     if _on_load in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load)
+    for km, kmi in _keymaps:
+        try:
+            km.keymap_items.remove(kmi)
+        except (ReferenceError, RuntimeError):
+            pass
+    _keymaps.clear()
+    if _on_depsgraph in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.remove(_on_depsgraph)
+    if _ov["handle"] is not None:
+        bpy.types.SpaceView3D.draw_handler_remove(_ov["handle"], "WINDOW")
+        _ov["handle"] = None
+    for k in ("targets", "meshes", "simple"):
+        _ov[k].clear()
+    for p in ("qp_ie_overlay", "qp_ie_overlay_budget"):
+        if hasattr(bpy.types.Scene, p):
+            delattr(bpy.types.Scene, p)
     for c in reversed(classes):
         ModuleManager.safe_unregister_class(c)
