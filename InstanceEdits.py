@@ -1004,6 +1004,10 @@ class QP_OT_instance_edits_toggle(bpy.types.Operator):
     def execute(self, context):
         mod = find_modifier(resolve_target(context.active_object))
         set_modifier_input(mod, "Use Edits", not get_modifier_input(mod, "Use Edits"))
+        for window in context.window_manager.windows:   # a Python input write sends no redraw notifier
+            for area in window.screen.areas:
+                if area.type in {"VIEW_3D", "PROPERTIES"}:
+                    area.tag_redraw()
         return {"FINISHED"}
 
 
