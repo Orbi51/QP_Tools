@@ -12,7 +12,8 @@ import bpy
 from mathutils import Matrix, Vector
 
 GROUP_NAME = ".QP_Instance Edits V01"
-GROUP_VERSION = 1
+GROUP_VERSION = 2   # 2: Follow Surface
+RAY_LENGTH = 1000.0
 MOD_NAME = "QP Instance Edits"
 ID_SPLIT = 65536          # id -> (floor(id / 65536), id mod 65536): both exact in a float, a 32-bit id is not
 KEY_Z = 1.0               # keys sit at z = 1 so an empty lookup (0, 0, 0) never matches
@@ -78,9 +79,9 @@ class _Builder:
         self.feed(n.inputs[0], a)
         if op == "SCALE":
             self.feed(self.sock(n, "Scale"), b)
-        else:
+        elif b is not None:
             self.feed(n.inputs[1], b)
-        return self.sock(n, "Value" if op == "DISTANCE" else "Vector", True)
+        return self.sock(n, "Value" if op in {"DISTANCE", "DOT_PRODUCT"} else "Vector", True)
 
     def compare(self, data_type, op, a, b, x, y):
         n = self.node("FunctionNodeCompare", x, y, data_type=data_type, operation=op)
@@ -115,6 +116,128 @@ class _Builder:
         return n.outputs[0]
 
 
+def _follow_surface(g, gi, inst_in, boxes, edit_m):
+    """Snap each edit onto the surface: cast along the surface normal at the edit's original (procedural) place,
+    from the edited position, both ways, nearest hit wins. The edit keeps the procedural instance's offset from the
+    surface, and with Align to Surface it turns by the change of surface normal (the user's own tilt is kept)."""
+    X, Y = -1000, 1400
+    so = g.node("GeometryNodeObjectInfo", X, Y, transform_space="RELATIVE")
+    g.feed(so.inputs["Object"], g.sock(gi, "Surface Object", True))
+    sc = g.node("GeometryNodeCollectionInfo", X, Y - 200, transform_space="RELATIVE")
+    g.feed(sc.inputs["Collection"], g.sock(gi, "Surface Collection", True))
+    own = g.node("GeometryNodeSeparateComponents", X, Y - 400)
+    g.feed(own.inputs[0], inst_in)
+    ownsw = g.node("GeometryNodeSwitch", X + 200, Y - 400, input_type="GEOMETRY")
+    g.feed(ownsw.inputs["Switch"], g.sock(gi, "Surface Input Mesh", True))
+    g.feed(ownsw.inputs["True"], g.sock(own, "Mesh", True))
+    sj = g.node("GeometryNodeJoinGeometry", X + 400, Y - 100)
+    for s in (g.sock(so, "Geometry", True), sc.outputs[0], ownsw.outputs[0]):
+        g.feed(sj.inputs[0], s)
+    rz = g.node("GeometryNodeRealizeInstances", X + 600, Y - 100)
+    g.feed(rz.inputs[0], sj.outputs[0])
+    surf = rz.outputs[0]
+    nrm = g.node("GeometryNodeInputNormal", X + 600, Y - 300).outputs[0]
+
+    orig = g.named("qp_orig", "FLOAT4X4", X, Y - 600)
+    st0 = g.node("FunctionNodeSeparateTransform", X + 200, Y - 600)
+    g.feed(st0.inputs[0], orig)
+    o_t = g.sock(st0, "Translation", True)
+    ste = g.node("FunctionNodeSeparateTransform", X + 200, Y - 800)
+    g.feed(ste.inputs[0], edit_m)
+    e_t = g.sock(ste, "Translation", True)
+
+    gp = g.node("GeometryNodeProximity", X + 800, Y - 500, target_element="FACES")
+    g.feed(gp.inputs[0], surf)
+    g.feed(g.sock(gp, "Sample Position"), o_t)
+    p0 = g.sock(gp, "Position", True)
+    sns = g.node("GeometryNodeSampleNearestSurface", X + 800, Y - 700, data_type="FLOAT_VECTOR")
+    g.feed(sns.inputs[0], surf)
+    g.feed(g.sock(sns, "Value"), nrm)
+    g.feed(g.sock(sns, "Sample Position"), o_t)
+    n0 = g.vmath("NORMALIZE", g.sock(sns, "Value", True), None, X + 1000, Y - 700)
+
+    def cast(direction, y):
+        rc = g.node("GeometryNodeRaycast", X + 1200, y, data_type="FLOAT_VECTOR")
+        if hasattr(rc, "mapping"):   # 4.5; 5.2 has an Interpolation menu socket, already "Interpolated"
+            rc.mapping = "INTERPOLATED"
+        g.feed(rc.inputs["Target Geometry"], surf)
+        g.feed(g.sock(rc, "Attribute"), nrm)
+        g.feed(rc.inputs["Source Position"], e_t)
+        g.feed(rc.inputs["Ray Direction"], direction)
+        g.feed(rc.inputs["Ray Length"], RAY_LENGTH)
+        return (g.sock(rc, "Is Hit", True), g.sock(rc, "Hit Position", True),
+                g.sock(rc, "Hit Distance", True), g.sock(rc, "Attribute", True))
+    dh, dp, dd, dn = cast(g.vmath("SCALE", n0, -1.0, X + 1000, Y - 900), Y - 500)
+    uh, up, ud, un = cast(n0, Y - 800)
+    use_up = g.band(uh, g.band(g.band(dh, None, X + 1400, Y - 1000, "NOT"),
+                               g.compare("FLOAT", "LESS_THAN", ud, dd, X + 1400, Y - 1100), X + 1500, Y - 1000, "OR"),
+                    X + 1600, Y - 1000)
+    hit = g.band(dh, uh, X + 1600, Y - 1100, "OR")
+
+    def pick(a, b, y):
+        s = g.node("GeometryNodeSwitch", X + 1800, y, input_type="VECTOR")
+        g.feed(s.inputs["Switch"], use_up)
+        g.feed(s.inputs["False"], a)
+        g.feed(s.inputs["True"], b)
+        return s.outputs[0]
+    h_p = pick(dp, up, Y - 500)
+    n1 = g.vmath("NORMALIZE", pick(dn, un, Y - 700), None, X + 2000, Y - 700)
+
+    # rotation taking n0 to n1 (axis-angle; identity when the normals agree), only with Align to Surface
+    dot = g.vmath("DOT_PRODUCT", n0, n1, X + 2200, Y - 600)
+    ang = g.math("ARCCOSINE", g.math("MINIMUM", g.math("MAXIMUM", dot, -1.0, X + 2300, Y - 600), 1.0, X + 2400, Y - 600),
+                 0.0, X + 2500, Y - 600)
+    ang = g.math("MULTIPLY", ang, g.sock(gi, "Align to Surface", True), X + 2600, Y - 600)
+    aa = g.node("FunctionNodeAxisAngleToRotation", X + 2800, Y - 700)
+    g.feed(aa.inputs["Axis"], g.vmath("NORMALIZE", g.vmath("CROSS_PRODUCT", n0, n1, X + 2200, Y - 800), None,
+                                      X + 2400, Y - 800))
+    g.feed(aa.inputs["Angle"], ang)
+    R = aa.outputs[0]
+
+    def rot(v, y):
+        n = g.node("FunctionNodeRotateVector", X + 3000, y)
+        g.feed(n.inputs["Vector"], v)
+        g.feed(n.inputs["Rotation"], R)
+        return n.outputs[0]
+    # new = Translate(target - R e_t) @ R @ edit: the edit turns by R about its own origin, which lands on target
+    target = g.vmath("ADD", h_p, rot(g.vmath("SUBTRACT", o_t, p0, X + 2800, Y - 400), Y - 400), X + 3200, Y - 400)
+    ct = g.node("FunctionNodeCombineTransform", X + 3400, Y - 500)
+    g.feed(ct.inputs["Translation"], g.vmath("SUBTRACT", target, rot(e_t, Y - 600), X + 3300, Y - 500))
+    g.feed(ct.inputs["Rotation"], R)
+    mm = g.node("FunctionNodeMatrixMultiply", X + 3600, Y - 500)
+    g.feed(mm.inputs[0], ct.outputs[0])
+    g.feed(mm.inputs[1], edit_m)
+    on = g.band(g.sock(gi, "Follow Surface", True), hit, X + 3600, Y - 300)
+    ms = g.node("GeometryNodeSwitch", X + 3800, Y - 400, input_type="MATRIX")
+    g.feed(ms.inputs["Switch"], on)
+    g.feed(ms.inputs["False"], edit_m)
+    g.feed(ms.inputs["True"], mm.outputs[0])
+    cap = g.node("GeometryNodeCaptureAttribute", X + 4000, Y - 400, domain="POINT")
+    cap.capture_items.new("MATRIX", "Snapped")
+    g.feed(cap.inputs["Geometry"], boxes)
+    g.feed(g.sock(cap, "Snapped"), ms.outputs[0])
+    return cap.outputs[0], g.sock(cap, "Snapped", True)
+
+
+def upgrade_node_group():
+    """Swap an outdated Instance Edits group for the current one. Sockets are only ever appended, so the
+    modifiers keep their values. Returns True if something was upgraded."""
+    old = [ng for ng in bpy.data.node_groups if ng.name.startswith(GROUP_NAME) and ng.library is None
+           and ng.get("qp_version", 0) < GROUP_VERSION]
+    if not old:
+        return False
+    new = build_node_group()
+    for ng in old:
+        if ng != new:
+            ng.user_remap(new)
+            bpy.data.node_groups.remove(ng)
+    for ob in bpy.data.objects:
+        mod = find_modifier(ob) if ob.type in {"MESH", "CURVE", "POINTCLOUD", "CURVES"} else None
+        if mod is not None:
+            ob.update_tag()
+    return True
+
+
 def build_node_group():
     """Return the Instance Edits node group, building it when missing or outdated."""
     ng = bpy.data.node_groups.get(GROUP_NAME)
@@ -132,6 +255,12 @@ def build_node_group():
     use = it.new_socket("Use Edits", in_out="INPUT", socket_type="NodeSocketBool")
     use.default_value = True
     it.new_socket("Instances", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    it.new_socket("Follow Surface", in_out="INPUT", socket_type="NodeSocketBool")
+    it.new_socket("Surface Object", in_out="INPUT", socket_type="NodeSocketObject")
+    it.new_socket("Surface Collection", in_out="INPUT", socket_type="NodeSocketCollection")
+    it.new_socket("Surface Input Mesh", in_out="INPUT", socket_type="NodeSocketBool")
+    al = it.new_socket("Align to Surface", in_out="INPUT", socket_type="NodeSocketBool")
+    al.default_value = True
 
     g = _Builder(ng)
     gi = g.node("NodeGroupInput", -2400, 0)
@@ -187,6 +316,7 @@ def build_node_group():
     g.feed(m2p.inputs["Mesh"], g.sock(cap, "Geometry", True))
     g.feed(m2p.inputs["Selection"], ok)
     boxes = m2p.outputs[0]
+    boxes, cap_m = _follow_surface(g, gi, inst_in, boxes, cap_m)
     keys_n = g.node("GeometryNodeSetPosition", 500, 300)
     g.feed(keys_n.inputs["Geometry"], boxes)
     g.feed(keys_n.inputs["Position"], cap_k)
@@ -304,12 +434,46 @@ def ensure_linked(edits, target, context):
     return True
 
 
+def detect_surface(target, mod):
+    """Fill the surface inputs from what the scatter snaps to: DrawScatter / DrawArray 'Snap on Surfaces' (its
+    Surfaces collection and object), or a mesh target whose scatter output keeps its own mesh (Scatter on Surface).
+    Turns Follow Surface on when a surface was found. Returns True if found."""
+    found = False
+    for m in target.modifiers:
+        if m == mod or m.type != "NODES" or m.node_group is None:
+            continue
+        # DrawScatter's names carry stray spaces / casing ("Snap on Surfaces ", "Surfaces object"): match loosely
+        names = {it.name.strip().lower(): it.name for it in m.node_group.interface.items_tree
+                 if getattr(it, "in_out", None) == "INPUT"}
+        snap = names.get("snap on surfaces")
+        if snap and "surfaces" in names and get_modifier_input(m, snap):
+            coll = get_modifier_input(m, names["surfaces"])
+            obj_name = names.get("surfaces object") or names.get("object")
+            obj = get_modifier_input(m, obj_name) if obj_name else None
+            if coll is not None:
+                set_modifier_input(mod, "Surface Collection", coll)
+            if isinstance(obj, bpy.types.Object):
+                set_modifier_input(mod, "Surface Object", obj)
+            found = found or coll is not None or obj is not None
+    if not found and target.type == "MESH":
+        dg = bpy.context.evaluated_depsgraph_get()
+        gs = bpy.types.GeometrySet.from_evaluated_object(target.evaluated_get(dg))
+        if gs.mesh is not None and len(gs.mesh.polygons):
+            set_modifier_input(mod, "Surface Input Mesh", True)
+            found = True
+    if found:
+        set_modifier_input(mod, "Follow Surface", True)
+    return found
+
+
 def setup(target):
     """Add (or find) the modifier, the Edits object and the palette for a scatter object. Returns the modifier."""
+    upgrade_node_group()
     mod = find_modifier(target)
     if mod is None:
         mod = target.modifiers.new(MOD_NAME, "NODES")
         mod.node_group = build_node_group()
+        detect_surface(target, mod)
     idx = list(target.modifiers).index(mod)
     if idx != len(target.modifiers) - 1:   # edits must be last
         target.modifiers.move(idx, len(target.modifiers) - 1)
@@ -700,7 +864,7 @@ def resync_edits(target, context, reach=1.0):
 
 
 def enter_box_edit(context, edits):
-    """Make the Edits object active in Edit Mode with Individual Origins (previous pivot kept on the object)."""
+    """Make the Edits object active in Edit Mode (the user's pivot setting is left alone)."""
     if context.mode != "OBJECT":
         bpy.ops.object.mode_set(mode="OBJECT")
     target = target_of(edits)
@@ -712,20 +876,12 @@ def enter_box_edit(context, edits):
         ob.select_set(False)
     context.view_layer.objects.active = edits
     edits.select_set(True)
-    ts = context.scene.tool_settings
-    if "qp_prev_pivot" not in edits.keys():
-        edits["qp_prev_pivot"] = ts.transform_pivot_point
-    ts.transform_pivot_point = "INDIVIDUAL_ORIGINS"
     bpy.ops.object.mode_set(mode="EDIT")
 
 
 def leave_box_edit(context, edits):
     if context.mode != "OBJECT":
         bpy.ops.object.mode_set(mode="OBJECT")
-    prev = edits.get("qp_prev_pivot")
-    if prev:
-        context.scene.tool_settings.transform_pivot_point = prev
-        del edits["qp_prev_pivot"]
 
 
 # ---------------------------------------------------------------- picking (screen space)
@@ -955,7 +1111,7 @@ class QP_OT_instance_edits_edit(bpy.types.Operator):
 
 
 class QP_OT_instance_edits_finish(bpy.types.Operator):
-    """Leave box editing: keep only the instances you changed, restore the pivot"""
+    """Leave box editing: keep only the instances you changed"""
     bl_idname = "qp.instance_edits_finish"
     bl_label = "Finish"
     bl_options = {"REGISTER", "UNDO"}
@@ -1100,6 +1256,8 @@ class QP_PT_instance_edits(bpy.types.Panel):
             col.label(text="G / R / S the boxes")
             col.label(text="X: back to procedural")
             col.operator(QP_OT_instance_edits_finish.bl_idname, icon="CHECKMARK")
+            if mod is not None:
+                self.draw_surface(layout, mod)
             return
         col.operator(QP_OT_instance_edits_pick.bl_idname, icon="RESTRICT_SELECT_OFF")
         if mod is None:
@@ -1122,11 +1280,38 @@ class QP_PT_instance_edits(bpy.types.Panel):
         if st and (st["orphans"] or st["moved"]):
             box.label(text=f"{st['orphans']} orphan(s), {st['moved']} moved")
             box.operator(QP_OT_instance_edits_resync.bl_idname, icon="LINKED")
+        self.draw_surface(layout, mod)
         if edits and edits.name not in context.view_layer.objects:
             layout.label(text="Edits object not in the scene (deleted?)", icon="ERROR")
             layout.label(text="Edit Boxes puts it back")
         if target.modifiers[-1] != mod:
             layout.label(text="Instance Edits must be the last modifier", icon="ERROR")
+
+
+    @staticmethod
+    def draw_surface(layout, mod):
+        items = {it.name: it for it in mod.node_group.interface.items_tree if getattr(it, "in_out", None) == "INPUT"}
+        if "Follow Surface" not in items:
+            return
+        props = getattr(mod, "properties", None)
+        new_api = props is not None and hasattr(props, "inputs")
+
+        def draw(lay, name, text, search=None):
+            ident = items[name].identifier
+            if new_api:
+                lay.prop(getattr(props.inputs, ident), "value", text=text)
+            elif search:
+                lay.prop_search(mod, f'["{ident}"]', bpy.data, search, text=text)
+            else:
+                lay.prop(mod, f'["{ident}"]', text=text)
+        box = layout.box()
+        draw(box, "Follow Surface", "Follow Surface")
+        col = box.column()
+        col.active = bool(get_modifier_input(mod, "Follow Surface"))
+        draw(col, "Surface Object", "Object", "objects")
+        draw(col, "Surface Collection", "Collection", "collections")
+        draw(col, "Surface Input Mesh", "Scatter's Own Mesh")
+        draw(col, "Align to Surface", "Align to Surface")
 
 
 # ---------------------------------------------------------------- keep slots right after renames
@@ -1140,6 +1325,7 @@ def _refresh_all_slots():
 
 def _slot_timer():
     try:
+        upgrade_node_group()
         _refresh_all_slots()
     except Exception as e:   # never let the timer die
         print(f"Instance Edits: slot refresh failed: {e}")
@@ -1148,6 +1334,7 @@ def _slot_timer():
 
 @bpy.app.handlers.persistent
 def _on_load(_dummy):
+    upgrade_node_group()
     _refresh_all_slots()
 
 
