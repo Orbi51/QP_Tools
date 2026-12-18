@@ -1840,6 +1840,16 @@ class NODE_OT_qp_cluster_layout(Operator):
         ],
         default='ALL',
     )
+    grouping: EnumProperty(
+        name="Group By",
+        items=[
+            ('CLUSTERS', "Clusters", "One cluster per geometry operation and the values it uses"),
+            ('STEPS', "Steps (Experimental)", "Clusters grouped into steps that read as functions: a run of "
+                                              "geometry operations with the clusters feeding it, each step in its "
+                                              "own frame with its clusters inside"),
+        ],
+        default='CLUSTERS',
+    )
     keep_frames: BoolProperty(
         name="Keep Frames",
         description="Use the existing frames as clusters. Off: the frames are removed and the clusters are found "
@@ -1869,13 +1879,16 @@ class NODE_OT_qp_cluster_layout(Operator):
         col = self.layout.column()
         col.prop(self, "scope", expand=True)
         col.separator()
+        col.prop(self, "grouping", expand=True)
+        col.separator()
         col.prop(self, "keep_frames")
         col.prop(self, "frames")
         col.prop(self, "split_inputs")
 
     def execute(self, context):
         tree = context.space_data.edit_tree
-        kw = dict(frames=self.frames, split_inputs=self.split_inputs, keep_frames=self.keep_frames)
+        kw = dict(frames=self.frames, split_inputs=self.split_inputs, keep_frames=self.keep_frames,
+                  steps=self.grouping == 'STEPS')
         t0 = time.perf_counter()
         if self.scope == 'SELECTED':
             sel = _selected(tree)
