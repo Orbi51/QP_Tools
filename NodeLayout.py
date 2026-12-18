@@ -24,12 +24,11 @@ module_enabled = True
 _is_registered = False
 
 GAP_X, GAP_Y = 40, 24            # inside a cluster
-CL_GAP_X, CL_GAP_Y = 180, 120    # between clusters
 MIN_CLUSTER = 4
 FRAME_TOP, SUB_FRAME_TOP = 30.0, 38.0   # frame top above its top nodes; extra when the top row is a sub-frame (5.2)
 LANE_GAP = 26.0                        # lane above the frame / lane under it
 MAX_MERGED = 14
-STEP_GAP_X, STEP_GAP_Y = 240, 240   # between steps (layout_steps): clusters inside a step keep SUB_GAP
+STEP_GAP_X, STEP_GAP_Y = 240, 240   # between steps: clusters inside a step keep SUB_GAP
 MIN_STEP, MAX_STEP = 8, 30          # auto_steps: smaller steps join a neighbor, up to this size
 FLOW_TYPES = {'GEOMETRY', 'SHADER'}
 # reroutes of these types can break the tree (an Image reroute in a 5.2 shader group drops every socket of its group
@@ -54,7 +53,6 @@ TRUNK_GAP = 40.0                 # trunks of different lanes in one gap keep thi
 DIRECT_BEND = 1200.0             # a direct link this long that changes height runs level and bends late
 BEND_DX = 160.0                  # a lane bends into its target this far before it, where nothing is in the way
 _SCALE = [1.0]                   # node.dimensions / view units (the UI scale), set per tree by _measure_scale
-_V2 = [False]                    # layout_clusters(steps=True): boxes placed by their real neighbors
 _SPLIT = [True]                  # split Group Inputs (layout_clusters' split_inputs), read by _layout_block
 
 
@@ -1401,13 +1399,12 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
     def ftop(i):
         return FRAME_TOP + SUB_FRAME_TOP * _depth(blocks[i][3]) if frames and len(clusters[i][1]) > 1 else 0.0
     ox = {i: colx[c] + (colw[c] - blocks[i][1]) * 0.5 * (i not in main) for c, ids in by_col.items() for i in ids}
-    if _V2[0]:                                          # no shared column width: a box starts right after its
-        done_ = []                                      # feeders and after the boxes beside it (same height)
-        for i in sorted(ox, key=lambda i: (ccol[i], i)):
-            yb, yt = top[i] - blocks[i][2] - gap_y, top[i] + ftop(i) + gap_y
-            ox[i] = max((ox[j] + blocks[j][1] + gap_x for j in done_ if ccol[j] < ccol[i]
-                         and (j in cp[i] or (top[j] - blocks[j][2] < yt and yb < top[j] + ftop(j)))), default=0.0)
-            done_.append(i)
+    done_ = []                                          # no shared column width: a box starts right after its
+    for i in sorted(ox, key=lambda i: (ccol[i], i)):    # feeders and after the boxes beside it (same height)
+        yb, yt = top[i] - blocks[i][2] - gap_y, top[i] + ftop(i) + gap_y
+        ox[i] = max((ox[j] + blocks[j][1] + gap_x for j in done_ if ccol[j] < ccol[i]
+                     and (j in cp[i] or (top[j] - blocks[j][2] < yt and yb < top[j] + ftop(j)))), default=0.0)
+        done_.append(i)
     # a side cluster sits against what uses it: it slides right, up to a cluster gap before its nearest
     # consumer, as far as it fits clear of the other clusters, so the eye travels less between them. It keeps
     # its column for the lanes (which also keep clear of it in the columns it now reaches into).
@@ -1426,7 +1423,6 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
                 bx, by = (x, y) if b2 == i else (ox[b2], top[b2])
                 c += abs(bx + bxl - ax - axl) + COST_V * abs(by + sb - ay - sa)
         return c
-    slid = []
     for i in sorted(ox, key=lambda i: (-ccol[i], i)):
         if i in main or not cs[i]:
             continue
@@ -1444,7 +1440,6 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
             sx -= BEND_STEP
         if sx > ox[i] + 1 and cost_at(i, sx, sy) < cost_at(i, ox[i], top[i]):
             ox[i], top[i] = sx, sy
-            slid.append(i)
     loc, specs, H = {}, [], 0.0
     for c, ids in by_col.items():
         for i in ids:
@@ -1459,11 +1454,8 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
     # far targets branch off it). Shortest jumps first, each lane runs straight at its source's height when that is
     # clear of the clusters it crosses and of the lanes already there, else at the clear height nearest its ends
     # (_lane_y): in a gap between clusters, under them, or over them.
-    if _V2[0]:                                          # a gap is just left of its column's first box
-        gapx = [min(ox[i] for i in by_col[c]) - gap_x * 0.5 for c in range(ncol)]
-        x = max(ox[i] + blocks[i][1] for i in ox) + gap_x
-    else:
-        gapx = [colx[c] - gap_x * 0.5 for c in range(ncol)]
+    gapx = [min(ox[i] for i in by_col[c]) - gap_x * 0.5 for c in range(ncol)]     # just left of a column's first box
+    x = max(ox[i] + blocks[i][1] for i in ox) + gap_x
     by_src = {}
     for l in list(tree.links):
         a, b_ = l.from_node.name, l.to_node.name
@@ -1477,15 +1469,10 @@ def _arrange(tree, clusters, preds, succs, pos, only, frames, gap_x, gap_y, sink
         lo, hi = ccol[cid[a]] + 1, max(ccol[cid[l.to_node.name]] for l in ls)
         jobs.append((hi - lo, lo, a, sid, ls))
     sp = _spans(by_col, top, blocks, ftop)
-    if _V2[0]:                                          # a lane through column c keeps clear of every box there
-        for i in ox:
-            for c in range(ncol):
-                hi_x = gapx[c + 1] if c + 1 < ncol else float('inf')
-                if c != ccol[i] and ox[i] < hi_x and gapx[c] < ox[i] + blocks[i][1]:
-                    sp.setdefault(c, []).append((top[i] - blocks[i][2] - LANE_GAP, top[i] + ftop(i) + LANE_GAP))
-    for i in (() if _V2[0] else slid):
+    for i in ox:                                        # a lane through column c keeps clear of every box there
         for c in range(ncol):
-            if c != ccol[i] and ox[i] < colx[c] + colw[c] and colx[c] - gap_x < ox[i] + blocks[i][1]:
+            hi_x = gapx[c + 1] if c + 1 < ncol else float('inf')
+            if c != ccol[i] and ox[i] < hi_x and gapx[c] < ox[i] + blocks[i][1]:
                 sp.setdefault(c, []).append((top[i] - blocks[i][2] - LANE_GAP, top[i] + ftop(i) + LANE_GAP))
 
     def sock_y(n, ident, out):
@@ -1603,8 +1590,8 @@ def _copy_node(tree, n):
     return c
 
 
-def layout_clusters(tree, clusters=None, frames=True, split_inputs=True, keep_frames=True, only=None, steps=False):
-    """Lay out `tree` in labelled clusters. clusters: [(label, [node names])] or None for auto_clusters().
+def layout_clusters(tree, clusters=None, frames=True, split_inputs=True, keep_frames=True, only=None):
+    """Lay out `tree` in labelled steps. clusters: [(label, [node names])] or None for auto_steps().
     Existing reroutes are dissolved first (the layout adds its own), so running it again gives the same result
     instead of turning old reroutes into clusters of their own. keep_frames=False ignores the existing frames
     (they are removed and the clusters are found from the graph).
@@ -1619,7 +1606,6 @@ def layout_clusters(tree, clusters=None, frames=True, split_inputs=True, keep_fr
         anchor = _corner(tree, only)
     _dissolve_reroutes(tree, only)
     _SPLIT[0] = split_inputs
-    _V2[0] = steps
     if split_inputs:
         _join_group_inputs(tree, only)
     _drop_unlinked_inputs(tree, only)
@@ -1629,7 +1615,7 @@ def layout_clusters(tree, clusters=None, frames=True, split_inputs=True, keep_fr
         _drop_frames(tree, only)
     nodes, preds, succs, order = _graph(tree, only)
     if clusters is None:
-        clusters = auto_steps(tree, only) if steps else auto_clusters(tree, only)
+        clusters = auto_steps(tree, only)
     pos = {k: i for i, k in enumerate(order)}
     clusters = [(lab, sorted(ms, key=lambda k: pos[k])) for lab, ms in clusters if ms]
     cid = {k: i for i, (_, ms) in enumerate(clusters) for k in ms}
@@ -1660,7 +1646,7 @@ def layout_clusters(tree, clusters=None, frames=True, split_inputs=True, keep_fr
                     only.add(ng.name)
             for o in gi.outputs:
                 o.hide = bool(o.identifier) and not o.is_linked
-        for n in (nodes if steps else ()):              # steps: an input node read in several steps gets a copy
+        for n in nodes:                                 # an input node read in several steps gets a copy
             if n.name not in cid or not _copyable(n):   # in each, no wire across the tree
                 continue
             by_cl = {}
@@ -1697,9 +1683,8 @@ def layout_clusters(tree, clusters=None, frames=True, split_inputs=True, keep_fr
     if frames:                                                 # old frames are replaced
         _drop_frames(tree, only)
     outs = [n.name for n in nodes if n.bl_idname in ('NodeGroupOutput', 'ShaderNodeOutputMaterial')]
-    gx, gy = (STEP_GAP_X, STEP_GAP_Y) if steps else (CL_GAP_X, CL_GAP_Y + 40)
     loc, _, _, specs, main, lane = _arrange(tree, clusters, preds, succs, pos, only, frames,
-                                            gx, gy, outs[0] if outs else None)
+                                            STEP_GAP_X, STEP_GAP_Y, outs[0] if outs else None)
     parent_of = {}
     if frames:
         _make_frames(tree, specs, None, 16, parent_of)
@@ -1839,11 +1824,6 @@ def auto_steps(tree, only=None):
     return out
 
 
-def layout_steps(tree, only=None):
-    """Prototype: layout_clusters on auto_steps, without frames (the steps read by spacing alone)."""
-    return layout_clusters(tree, frames=False, keep_frames=False, only=only, steps=True)
-
-
 def layout_detached(tree, **kw):
     """layout_clusters() on a group while nothing uses it. Editing a group that other trees use makes Blender
     update every user tree after each edit (minutes for big shared groups); so its users are pointed at a
@@ -1890,7 +1870,7 @@ def _selected(tree):
 
 
 class NODE_OT_qp_cluster_layout(Operator):
-    """Lay the node tree out in framed clusters, every link going left to right"""
+    """Lay the node tree out in framed steps, every link going left to right"""
     bl_idname = "node.qp_cluster_layout"
     bl_label = "Cluster Layout"
     bl_options = {'REGISTER', 'UNDO'}
@@ -1905,16 +1885,6 @@ class NODE_OT_qp_cluster_layout(Operator):
         ],
         default='ALL',
     )
-    grouping: EnumProperty(
-        name="Group By",
-        items=[
-            ('CLUSTERS', "Clusters", "One cluster per geometry operation and the values it uses"),
-            ('STEPS', "Steps (Experimental)", "Clusters grouped into steps that read as functions: a run of "
-                                              "geometry operations with the clusters feeding it, each step in its "
-                                              "own frame with its clusters inside"),
-        ],
-        default='CLUSTERS',
-    )
     keep_frames: BoolProperty(
         name="Keep Frames",
         description="Use the existing frames as clusters. Off: the frames are removed and the clusters are found "
@@ -1928,7 +1898,7 @@ class NODE_OT_qp_cluster_layout(Operator):
     )
     split_inputs: BoolProperty(
         name="Split Group Inputs",
-        description="One Group Input per cluster, showing only the sockets it uses. With Steps, an input node "
+        description="One Group Input per step, showing only the sockets it uses. An input node "
                     "read in several steps (Index, Position, Named Attribute...) also gets a copy in each",
         default=True,
     )
@@ -1945,16 +1915,13 @@ class NODE_OT_qp_cluster_layout(Operator):
         col = self.layout.column()
         col.prop(self, "scope", expand=True)
         col.separator()
-        col.prop(self, "grouping", expand=True)
-        col.separator()
         col.prop(self, "keep_frames")
         col.prop(self, "frames")
         col.prop(self, "split_inputs")
 
     def execute(self, context):
         tree = context.space_data.edit_tree
-        kw = dict(frames=self.frames, split_inputs=self.split_inputs, keep_frames=self.keep_frames,
-                  steps=self.grouping == 'STEPS')
+        kw = dict(frames=self.frames, split_inputs=self.split_inputs, keep_frames=self.keep_frames)
         t0 = time.perf_counter()
         if self.scope == 'SELECTED':
             sel = _selected(tree)
