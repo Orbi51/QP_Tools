@@ -1051,7 +1051,7 @@ class _PickData:
 # budget shared by all drawn instances; assets above their share are simplified (vertex clustering).
 
 OVERLAY_COLOR = (0.45, 0.75, 1.0)       # light blue
-OVERLAY_SELECTED = (0.75, 1.0, 1.0)     # selected (Edit Mode): bright cyan
+OVERLAY_SELECTED = (0.4, 1.0, 0.88)     # selected (Edit Mode): the same blue shifted to teal, a bit brighter
 OVERLAY_LIGHT = (0.3, 0.4, 0.866)
 OVERLAY_MIN_TRIS = 64   # a shape simplified below this no longer reads as itself: draw its bounds instead
 _ov = {"handle": None, "targets": {}, "meshes": {}, "simple": {}}
@@ -1242,7 +1242,7 @@ def _overlay_batches(target, e, mode, budget, selected=frozenset()):
             nrm /= np.maximum(np.linalg.norm(nrm, axis=-1, keepdims=True), 1e-12)
             shade = (0.45 + 0.55 * np.abs(nrm @ L)).repeat(3, axis=1)   # (instances, vertices)
             for keep, color, alpha, pos_l, col_l in ((~sel, OVERLAY_COLOR, 0.45, tri_pos, tri_col),
-                                                     (sel, OVERLAY_SELECTED, 0.85, stri_pos, stri_col)):
+                                                     (sel, OVERLAY_SELECTED, 0.55, stri_pos, stri_col)):
                 if keep.any():
                     s = shade[keep].reshape(-1)
                     pos_l.append(w[keep].reshape(-1, 3))
@@ -1258,6 +1258,12 @@ def _overlay_batches(target, e, mode, budget, selected=frozenset()):
             lines.append(w[~sel][:, ed].reshape(-1, 3))
             sel_lines.append(w[sel][:, ed].reshape(-1, 3))
     out = {}
+    if stri_pos:   # selected, seen through what is in front of it: faint
+        xcol = np.concatenate(stri_col).copy()
+        xcol[:, 3] = 0.15
+        sh = gpu.shader.from_builtin("SMOOTH_COLOR")
+        out["sel_xray"] = (sh, batch_for_shader(sh, "TRIS", {"pos": np.concatenate(stri_pos).astype(np.float32),
+                                                              "color": xcol.astype(np.float32)}))
     for name, pos_l, col_l in (("tris", tri_pos, tri_col), ("sel_tris", stri_pos, stri_col)):
         if pos_l:
             sh = gpu.shader.from_builtin("SMOOTH_COLOR")
@@ -1297,10 +1303,9 @@ def _draw_overlay():
         if "sel_tris" in e["batches"]:   # selected: drawn normally, then faintly through everything in front
             sh, b = e["batches"]["sel_tris"]
             b.draw(sh)
+            sh, b = e["batches"]["sel_xray"]
             gpu.state.depth_test_set("GREATER")
-            gpu.state.blend_set("ADDITIVE")
             b.draw(sh)
-            gpu.state.blend_set("ALPHA")
             gpu.state.depth_test_set("LESS_EQUAL")
         for name, color in (("lines", OVERLAY_COLOR), ("sel_lines", OVERLAY_SELECTED)):
             if name in e["batches"]:
