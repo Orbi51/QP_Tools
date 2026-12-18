@@ -557,91 +557,104 @@ def _align_rows(tree, cols, S):
     def rows(i, top):                  # only a line at the top row is the main line; lower ones just stay clear
         return ({(top[k] - off, False) for k, off, lo, hi in through.values() if lo < i < hi}
                 | {(top[k] - off, top[k] > -1.0) for k, off, lo, hi in edge.values() if lo < i < hi})
-    # field nodes hang from what they use them (the flow node on the main line), flow nodes follow what feeds them
-    pull = {k for k in S if not _is_flow(tree.nodes[k])}
-    # and never pull it: five field nodes under one flow node would otherwise outvote it and drag the line up
-    return _sweep(cols, ins, outs, hs, GAP_Y, rows, main=S - pull, pin=pin, pull=pull)
+    # the flow nodes are the main line, placed first; field nodes then hang from what uses them
+    return _place(cols, ins, outs, hs, GAP_Y, rows, first={k for k in S if _is_flow(tree.nodes[k])}, pin=pin)
 
 
-def _sweep(cols, ins, outs, hs, gap, rows=None, main=(), pin=None, pull=(), tol=0.0, level=False):
+def _stack_column(c, want, wt, hs, gap, rs):
+    """Tops for column c (top-down order kept) closest to `want`, around the clear rows rs: [(height, ceiling)].
+    The rows are zero-height items that hold their place: every item goes in a slot between two rows, under all the
+    ceilings, above the rows below its wanted middle; an item that doesn't fit in its slot moves down to the next
+    one (else the stacking would move the rows instead and put it on a line)."""
+    rs = sorted(rs, key=lambda r: -r[0])
+    lowest = min((y for y, ceil in rs if ceil), default=None)
+    first = sum(1 for y, _ in rs if lowest is not None and y >= lowest)
+    slot, prev = [], first
+    for k, w in zip(c, want):
+        prev = max(prev, sum(1 for y, _ in rs if y > w - hs[k] * 0.5))
+        slot.append(prev)
+    for j in range(len(rs)):
+        room = (rs[j - 1][0] if j else float('inf')) - rs[j][0]
+        while True:
+            inside = [n for n, s in enumerate(slot) if s == j]
+            if not inside or sum(hs[c[n]] + gap for n in inside) + gap <= room:
+                break
+            for n in range(inside[-1], len(slot)):
+                slot[n] = max(slot[n], j + 1)
+    items = []
+    for j in range(len(rs) + 1):
+        items += [(k, w, t, hs[k]) for k, w, t, s in zip(c, want, wt, slot) if s == j]
+        if j < len(rs):
+            items.append((None, rs[j][0], 1e6, 0.0))
+    ys = _stack([it[1] for it in items], [it[2] for it in items], [it[3] for it in items], gap)
+    return {it[0]: y for it, y in zip(items, ys) if it[0] is not None}
+
+
+def _place(cols, ins, outs, hs, gap, rows=None, first=(), pin=None, tol=0.0, level=False):
     """Tops for the items of `cols` (lists, left to right, each in its top-down order). ins[k] / outs[k]:
-    [(other item, d, flow)], the link straight when top[target] = top[source] - d. Each item moves to its preferred
-    link (a flow link first, else the median), from what feeds it, or for the items in `pull` (and the ones fed by
-    nothing) from what they feed, as close as the column order and gaps allow; passes in both directions let the
-    moves settle. rows(column index, top): [(height, ceiling)] that must stay clear in that column; every item goes
-    under a ceiling. Items in `main` follow links to other `main` items when they have some, and win over the
-    others when the column order makes them compete. pin: {item: wanted top} that wins the same way. tol: a flow link
-    bending less than this shares the other item's top instead. level: the `main` items run on one row.
+    [(other item, d, flow)], the link straight when top[target] = top[source] - d.
+    Two passes, one rule each:
+    1. left to right, the items of `first` (the main line) fed by a placed one, or pinned, go where the link from
+       what feeds them runs straight (a flow link first; within `tol` they share its top). A `level` line with no
+       pins starts at its first items, on the top row; an unpinned line otherwise hangs from its use (pass 2);
+    2. right to left, every other item hangs from what it feeds (else from what feeds it): it goes where that link
+       runs straight (a field link bending less than ALIGN_TOL shares the other item's top), and each column is
+       stacked around the main line, which holds its place.
+    A link counts by the median when there are several. rows(column index, top): [(height, ceiling)] that must stay
+    clear in that column; every item goes under a ceiling. pin: {item: wanted top}. level: the `first` items run on
+    one row (consecutive ones are joined even when no link joins them).
     Returns {item: top}, the highest at 0."""
+    pin = pin or {}
     top = {}
     for c in cols:
         y = 0.0
         for k in c:
             top[k] = y
             y -= hs[k] + gap
-    # an item is anchored when something placed feeds it (a pin, the main chain, or an anchored item); an item fed
-    # only by unanchored ones (a side branch reached through lanes) follows what it feeds instead, else the branch
-    # just follows itself and stays wherever it started
-    anch = set(pin or ()) | set(main)
-    for c in cols:
-        for k in c:
-            if any(a in anch for a, _, _ in ins[k]):
-                anch.add(k)
-    # level: the main items run on one row. Where the main chain jumps over columns on a lane, nothing links the two
-    # main items it joins, and each part would float on its own: a level link (same top) joins them
-    ms = [k for c in cols for k in c if k in main] if level else []
-    if len(ms) > 1:
-        ins, outs = {k: list(v) for k, v in ins.items()}, {k: list(v) for k, v in outs.items()}
+    if level:
+        ms = [k for c in cols for k in c if k in first]
+        ins = {k: list(v) for k, v in ins.items()}
         for a, b_ in zip(ms, ms[1:]):
             if not any(x[0] == a for x in ins[b_]):
                 ins[b_].append((a, 0.0, True))
-                outs[a].append((b_, 0.0, True))
-    for p in range(6):
-        for i, c in (enumerate(cols) if p % 2 == 0 else reversed(list(enumerate(cols)))):
-            want, wt = [], []
-            for k in c:
-                if pin and k in pin:
-                    want.append(pin[k])
-                    wt.append(1e5)
-                    continue
-                ii = ((k in main and [x for x in ins[k] if x[0] in main]) or [x for x in ins[k] if x[0] in anch]
-                      or ins[k])
-                oo = (k in main and [x for x in outs[k] if x[0] in main]) or outs[k]
-                up = [(f, top[a] - d, top[a]) for a, d, f in ii]
-                down = [(f, top[b_] + d, top[b_]) for b_, d, f in oo]
-                cand = (down or up) if k in pull or k not in anch else (up or down)
-                vs = sorted((r if abs(v - r) <= tol else v, r) for f, v, r in cand if f)
-                if not vs:                     # field links: share the other node's top when that bends them little
-                    vs = sorted((r if abs(v - r) <= ALIGN_TOL else v, r) for _, v, r in cand)
-                want.append(vs[(len(vs) - 1) // 2][0] if vs else top[k])
-                wt.append((1e3 if k in main else 1.0) if vs else 1e-3)
-            # the clear rows are zero-height items that hold their place: every item goes in a slot between two rows,
-            # under all the ceilings, above the rows below its wanted middle; an item that doesn't fit in its slot
-            # moves down to the next one (else the stacking would move the rows instead and put it on a line)
-            rs = sorted(rows(i, top) if rows else (), key=lambda r: -r[0])
-            lowest = min((y for y, ceil in rs if ceil), default=None)
-            first = sum(1 for y, _ in rs if lowest is not None and y >= lowest)
-            slot, prev = [], first
-            for k, w in zip(c, want):
-                prev = max(prev, sum(1 for y, _ in rs if y > w - hs[k] * 0.5))
-                slot.append(prev)
-            for j in range(len(rs)):
-                room = (rs[j - 1][0] if j else float('inf')) - rs[j][0]
-                while True:
-                    inside = [n for n, s in enumerate(slot) if s == j]
-                    if not inside or sum(hs[c[n]] + gap for n in inside) + gap <= room:
-                        break
-                    for n in range(inside[-1], len(slot)):
-                        slot[n] = max(slot[n], j + 1)
-            items = []
-            for j in range(len(rs) + 1):
-                items += [(k, w, t, hs[k]) for k, w, t, s in zip(c, want, wt, slot) if s == j]
-                if j < len(rs):
-                    items.append((None, rs[j][0], 1e6, 0.0))
-            ys = _stack([it[1] for it in items], [it[2] for it in items], [it[3] for it in items], gap)
-            for it, y in zip(items, ys):
-                if it[0] is not None:
-                    top[it[0]] = y
+
+    def straight(cand):
+        vs = sorted(r if abs(v - r) <= tol else v for f, v, r in cand if f)
+        if not vs:
+            vs = sorted(r if abs(v - r) <= ALIGN_TOL else v for _, v, r in cand)
+        return vs[(len(vs) - 1) // 2] if vs else None
+    placed = set()
+    for i, c in enumerate(cols):
+        sel, want = [], []
+        for k in c:
+            w = pin.get(k)
+            if w is None and k in first:
+                w = straight([(f, top[a] - d, top[a]) for a, d, f in ins[k] if a in placed])
+                if w is None and level and not pin and not any(a in first for a, _, _ in ins[k]):
+                    w = top[k]                 # a level line starts at its first items, on the top row
+            if w is not None:
+                sel.append(k)
+                want.append(w)
+        if sel:
+            top.update(_stack_column(sel, want, [1.0] * len(sel), hs, gap, rows(i, top) if rows else ()))
+            placed.update(sel)
+    done = set(placed)
+    for i, c in reversed(list(enumerate(cols))):
+        want, wt = [], []
+        for k in c:
+            if k in placed:
+                want.append(top[k])
+                wt.append(1e6)
+                continue
+            up = [(f, top[a] - d, top[a]) for a, d, f in ins[k] if a in done]
+            down = [(f, top[b_] + d, top[b_]) for b_, d, f in outs[k] if b_ in done]
+            # a flow branch (it passes a flow on) follows the flow that feeds it; the rest hang from their use
+            branch = any(f for _, _, f in outs[k]) and any(f for f, _, _ in up)
+            w = straight(up if branch or not down else down)
+            want.append(top[k] if w is None else w)
+            wt.append(1e-3 if w is None else 1.0)
+        top.update(_stack_column(c, want, wt, hs, gap, rows(i, top) if rows else ()))
+        done.update(c)
     y0 = max(top.values(), default=0.0)
     return {k: y - y0 for k, y in top.items()}
 
@@ -669,7 +682,7 @@ def _cluster_links(tree, blocks, cid):
 def _align_blocks(xl, blocks, ccol, by_col, gap, main):
     """Tops of the cluster blocks: like _align_rows one level up, over the links between neighbouring cluster
     columns and the other links drawn directly (links that skip columns run on lanes, at no fixed height, except the
-    ones _arrange can't reroute). The main chain follows itself first, so a side branch can't pull it off its row.
+    ones _arrange can't reroute). The main chain is placed first, on one row; side clusters then hang from it.
     by_col: {column: [clusters, top to bottom]}."""
     ins, outs = {i: [] for i in ccol}, {i: [] for i in ccol}
     for i, j, sa, sb, flow, direct, _, _ in xl:
@@ -677,8 +690,8 @@ def _align_blocks(xl, blocks, ccol, by_col, gap, main):
             continue
         ins[j].append((i, sb - sa, flow))
         outs[i].append((j, sb - sa, flow))
-    return _sweep([list(by_col[c]) for c in sorted(by_col)], ins, outs, {i: blocks[i][2] for i in ccol}, gap,
-                  main=main, tol=CL_ALIGN_TOL, level=True)
+    return _place([list(by_col[c]) for c in sorted(by_col)], ins, outs, {i: blocks[i][2] for i in ccol}, gap,
+                  first=main, tol=CL_ALIGN_TOL, level=True)
 
 
 def _columns(by_col, blocks, gap_x):
