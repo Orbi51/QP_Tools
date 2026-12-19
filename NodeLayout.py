@@ -246,19 +246,25 @@ def _type_label(n):
 
 
 def _relink(tree, link, new_from):
-    """Move `link` to start at `new_from`. On a multi-input socket (Join Geometry...) the order of the links matters and
-    links.new() always adds on top: the new link takes the old one's place before the old one is removed."""
+    """Move `link` to start at `new_from`, muted if it was. On a multi-input socket (Join Geometry...) the order of the
+    links matters and links.new() always adds on top: the new link takes the old one's place before the old one is
+    removed."""
     dst = link.to_socket
+    muted = link.is_muted
     if not dst.is_multi_input:
         tree.links.remove(link)
-        return tree.links.new(new_from, dst)
+        new = tree.links.new(new_from, dst)
+        new.is_muted = muted
+        return new
     same = next((l for l in dst.links if l.from_socket == new_from), None)
     if same is not None:               # a socket can't take the same source twice
         if same != link:
+            same.is_muted = same.is_muted and muted
             tree.links.remove(link)
         return same
     new = tree.links.new(new_from, dst)
     new.swap_multi_input_sort_id(link)
+    new.is_muted = muted
     tree.links.remove(link)
     return new
 
@@ -1153,14 +1159,16 @@ def _dissolve_reroutes(tree, only=None):
     if not rr:
         return
 
-    def source(sock):                        # real output socket feeding `sock` through reroutes
+    def source(sock):                        # real output socket feeding `sock` through reroutes, any link muted
+        muted = False
         while sock.links:
             fs = sock.links[0].from_socket
+            muted = muted or sock.links[0].is_muted
             if fs.node.name in rr:
                 sock = fs.node.inputs[0]
                 continue
-            return fs
-        return None
+            return fs, muted
+        return None, muted
     plan = []
     for n in tree.nodes:
         if n.name in rr:
@@ -1168,10 +1176,12 @@ def _dissolve_reroutes(tree, only=None):
         for s_ in n.inputs:
             for l in s_.links:
                 if l.from_node.name in rr:
-                    src = source(l.from_node.inputs[0])
+                    src, muted = source(l.from_node.inputs[0])
                     if src is not None:
-                        plan.append((l, src))
-    for l, src in plan:
+                        plan.append((l, src, muted))
+    for l, src, muted in plan:
+        if muted:                            # a muted link anywhere in the chain cuts it
+            l.is_muted = True
         _relink(tree, l, src)
     for nm_ in rr:
         tree.nodes.remove(tree.nodes[nm_])
@@ -1295,8 +1305,7 @@ def _join_group_inputs(tree, only=None):
     for n in gis[1:]:
         for o in n.outputs:
             for l in list(o.links):
-                muted = l.is_muted
-                _relink(tree, l, next(x for x in gis[0].outputs if x.identifier == o.identifier)).is_muted = muted
+                _relink(tree, l, next(x for x in gis[0].outputs if x.identifier == o.identifier))
         tree.nodes.remove(n)
     if len(gis) > 1:                   # out of its frame: it joins the cluster of what it feeds, whichever one was kept
         gis[0].parent = None
