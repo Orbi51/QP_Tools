@@ -246,11 +246,21 @@ def _type_label(n):
 
 
 def _relink(tree, link, new_from):
-    """Move `link` to start at `new_from`. Removes the old link first: on a multi-input socket (Join Geometry...)
-    links.new() ADDS a link instead of replacing it, which would duplicate the connection."""
+    """Move `link` to start at `new_from`. On a multi-input socket (Join Geometry...) the order of the links matters and
+    links.new() always adds on top: the new link takes the old one's place before the old one is removed."""
     dst = link.to_socket
+    if not dst.is_multi_input:
+        tree.links.remove(link)
+        return tree.links.new(new_from, dst)
+    same = next((l for l in dst.links if l.from_socket == new_from), None)
+    if same is not None:               # a socket can't take the same source twice
+        if same != link:
+            tree.links.remove(link)
+        return same
+    new = tree.links.new(new_from, dst)
+    new.swap_multi_input_sort_id(link)
     tree.links.remove(link)
-    return tree.links.new(new_from, dst)
+    return new
 
 
 def _label(tree, members, key=None):
@@ -1138,7 +1148,7 @@ def _layout_region(tree, ms, preds, succs, only=None, frames=True):
 
 
 def _dissolve_reroutes(tree, only=None):
-    """Replace every reroute chain by direct links (planned first by names / identifiers, then applied)."""
+    """Replace every reroute chain by direct links (planned first, then applied)."""
     rr = {n.name for n in tree.nodes if n.bl_idname == 'NodeReroute' and (only is None or n.name in only)}
     if not rr:
         return
@@ -1151,7 +1161,7 @@ def _dissolve_reroutes(tree, only=None):
                 continue
             return fs
         return None
-    plan = set()
+    plan = []
     for n in tree.nodes:
         if n.name in rr:
             continue
@@ -1160,13 +1170,11 @@ def _dissolve_reroutes(tree, only=None):
                 if l.from_node.name in rr:
                     src = source(l.from_node.inputs[0])
                     if src is not None:
-                        plan.add((src.node.name, src.identifier, n.name, s_.identifier))
+                        plan.append((l, src))
+    for l, src in plan:
+        _relink(tree, l, src)
     for nm_ in rr:
         tree.nodes.remove(tree.nodes[nm_])
-    for fn, fi, tn, ti in plan:
-        fs = next(o for o in tree.nodes[fn].outputs if o.identifier == fi)
-        ts = next(i for i in tree.nodes[tn].inputs if i.identifier == ti)
-        tree.links.new(fs, ts)
 
 
 def _thin_reroutes(tree, only=None):
