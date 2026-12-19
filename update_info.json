@@ -1,7 +1,7 @@
 {
     "addon": {
-        "version": "2.6.1",
-        "changelog": "- Cluster Layout: new layout. Clusters are grouped into steps that read as functions, each step in its own labelled frame, with wider gaps between steps. Shorter links on most trees and a flow that is easier to follow\n- Cluster Layout: side clusters sit next to what uses them, links that skip several columns run on clear lanes, and a link skipping a single column is drawn directly\n- Cluster Layout: an input node read in several steps (Index, Position, Named Attribute...) gets a copy in each, like Group Inputs. Turn off Split Group Inputs to keep single nodes\n- Instance Edits: edited instances are drawn as a light-blue overlay of their real shape in the viewport, selected ones in teal. Shapes, Bounds or Off, with a triangle budget\n- Instance Edits: one click in Edit Mode selects a whole box; drag for several, Shift adds, Ctrl removes. Only the selected boxes are shown (Show All Boxes brings them back)\n- Instance Edits: \"Instance\" transform orientation follows the box you click, so you can move and rotate along the asset's own axes\n- Fix: Instance Edits boxes no longer show up in Cycles' Rendered viewport. Boxes from 2.6.0 files are updated automatically",
-        "download_url": "https://github.com/Orbi51/QP_Tools/releases/download/v2.6.1/QP_Tools_V2.6.1.zip"
+        "version": "2.6.2",
+        "changelog": "- Fix: Cluster Layout could change the order of the inputs on Join Geometry and other multi-input sockets, which could change the result of a node tree. The order is now kept\n- Fix: Cluster Layout turned muted links back on when they went through a reroute. Muted links now stay muted",
+        "download_url": "https://github.com/Orbi51/QP_Tools/releases/download/v2.6.2/QP_Tools_V2.6.2.zip"
     }
 }
